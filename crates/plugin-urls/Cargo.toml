@@ -13,6 +13,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+fluent-uri.workspace = true
 runvil-plugin-sdk.workspace = true
 
 [dev-dependencies]

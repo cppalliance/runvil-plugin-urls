@@ -19,6 +19,27 @@ use runvil_plugin_sdk::{
     ToolOutput,
 };
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired to Lua prelude in the next commit")
+)]
+mod model;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired to Lua prelude in the next commit")
+)]
+mod ops;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired to Lua prelude in the next commit")
+)]
+mod parse;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired to Lua prelude in the next commit")
+)]
+mod serialize;
+
 /// The `urls` Plugin instance held by the Host while the Plugin is loaded.
 #[derive(Debug)]
 pub struct Urls;

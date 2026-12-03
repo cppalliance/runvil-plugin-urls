@@ -11,6 +11,8 @@ repository = "https://github.com/cppalliance/runvil-plugin-urls"
 # The Plugin SDK at contract 0.10, pinned to a commit. A Host loads this
 # Plugin only when its Harness speaks the same contract version.
 runvil-plugin-sdk = { version = "0.10.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "626bd548706a1ab05b4eea5d218a5ad3723642ed" }
+# RFC 3986 URI / relative-reference parser, percent-encoding, normalizer, and resolver.
+fluent-uri = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
