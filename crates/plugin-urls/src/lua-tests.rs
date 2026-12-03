@@ -1,0 +1,692 @@
+//! End-to-end tests of `UrlsPack::open` and all five `urls.*` functions
+//! through an in-memory `RvLua` fake.
+
+#![expect(
+    unsafe_code,
+    reason = "in-memory RvLua fake for testing Pack::open without a Harness"
+)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::{ptr, slice};
+
+use runvil_plugin_sdk::sys::{
+    RV_BOOLEAN, RV_ERR_LUA, RV_ERR_MISUSE, RV_ERR_TYPE, RV_ERR_UNSUPPORTED, RV_FUNCTION,
+    RV_INTEGER, RV_NIL, RV_OK, RV_STRING, RV_TABLE, RV_TABLE_LIST, RvBytes, RvCx, RvDrop,
+    RvFunction, RvFunctionInfo, RvIter, RvLua, RvMark, RvStatus, RvStr, RvUserdataType, RvValue,
+};
+use runvil_plugin_sdk::{LuaPrelude, Pack};
+
+use crate::UrlsPack;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Int(i64),
+    Str(String),
+}
+
+struct Table {
+    is_list: bool,
+    entries: BTreeMap<Key, RvValue>,
+}
+
+struct Func {
+    call: RvFunction,
+    drop_fn: Option<RvDrop>,
+    data: *mut c_void,
+}
+
+impl Drop for Func {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_fn {
+            // SAFETY: `self.data` was passed to `new_function` with `drop_fn`.
+            unsafe { drop_fn(self.data) };
+        }
+    }
+}
+
+struct IterState {
+    items: Vec<(RvValue, RvValue)>,
+    pos: usize,
+}
+
+#[derive(Default)]
+struct FakeVm {
+    strings: Vec<Vec<u8>>,
+    tables: Vec<Table>,
+    funcs: Vec<Func>,
+    iters: Vec<IterState>,
+    returns: Vec<RvValue>,
+    error: Option<String>,
+}
+
+thread_local! {
+    static VM: RefCell<FakeVm> = RefCell::new(FakeVm::default());
+}
+
+fn with_vm<R>(f: impl FnOnce(&mut FakeVm) -> R) -> R {
+    VM.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+fn val(kind: u32, payload: u64) -> RvValue {
+    RvValue {
+        kind,
+        reserved: 0,
+        payload,
+    }
+}
+
+unsafe fn read_str(s: RvStr) -> String {
+    if s.ptr.is_null() || s.len == 0 {
+        return String::new();
+    }
+    // SAFETY: test caller passes valid UTF-8 `RvStr`.
+    let bytes = unsafe { slice::from_raw_parts(s.ptr.cast::<u8>(), s.len) };
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn key_of(vm: &FakeVm, raw: RvValue) -> Result<Key, RvStatus> {
+    match raw.kind {
+        RV_INTEGER => Ok(Key::Int(raw.payload.cast_signed())),
+        RV_STRING => {
+            let idx = usize::try_from(raw.payload).map_err(|_| RV_ERR_MISUSE)?;
+            let bytes = vm.strings.get(idx).ok_or(RV_ERR_MISUSE)?;
+            Ok(Key::Str(String::from_utf8(bytes.clone()).unwrap()))
+        }
+        _ => Err(RV_ERR_TYPE),
+    }
+}
+
+unsafe extern "C" fn fake_raise(_cx: RvCx, message: RvStr) -> RvStatus {
+    // SAFETY: `message` is a valid `RvStr`.
+    let msg = unsafe { read_str(message) };
+    with_vm(|vm| vm.error = Some(msg));
+    RV_OK
+}
+
+unsafe extern "C" fn fake_error_message(_cx: RvCx, out: *mut RvStr) -> RvStatus {
+    with_vm(|vm| {
+        if let Some(msg) = &vm.error {
+            // SAFETY: `out` is writable and `msg` stays alive in `vm`.
+            unsafe {
+                *out = RvStr {
+                    ptr: msg.as_ptr().cast(),
+                    len: msg.len(),
+                };
+            }
+        }
+    });
+    RV_OK
+}
+
+unsafe extern "C" fn fake_clear_error(_cx: RvCx) -> RvStatus {
+    with_vm(|vm| vm.error = None);
+    RV_OK
+}
+
+unsafe extern "C" fn fake_check_cancel(_cx: RvCx) -> RvStatus {
+    RV_OK
+}
+
+unsafe extern "C" fn fake_mark(_cx: RvCx, out: *mut RvMark) -> RvStatus {
+    // SAFETY: `out` is writable.
+    unsafe { *out = RvMark { bits: 0 } };
+    RV_OK
+}
+
+unsafe extern "C" fn fake_release_to(_cx: RvCx, _mark: RvMark) -> RvStatus {
+    RV_OK
+}
+
+unsafe extern "C" fn fake_new_string(_cx: RvCx, bytes: RvBytes, out: *mut RvValue) -> RvStatus {
+    let slice = if bytes.ptr.is_null() || bytes.len == 0 {
+        &[]
+    } else {
+        // SAFETY: `bytes` is valid for `bytes.len` bytes.
+        unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) }
+    };
+    let handle = with_vm(|vm| {
+        let id = vm.strings.len() as u64;
+        vm.strings.push(slice.to_vec());
+        val(RV_STRING, id)
+    });
+    // SAFETY: `out` is writable.
+    unsafe { *out = handle };
+    RV_OK
+}
+
+unsafe extern "C" fn fake_string_bytes(_cx: RvCx, string: RvValue, out: *mut RvBytes) -> RvStatus {
+    if string.kind != RV_STRING {
+        return RV_ERR_TYPE;
+    }
+    with_vm(|vm| {
+        let idx = usize::try_from(string.payload).unwrap();
+        let bytes = &vm.strings[idx];
+        // SAFETY: `out` is writable and `bytes` stays pinned in `vm`.
+        unsafe {
+            *out = RvBytes {
+                ptr: bytes.as_ptr(),
+                len: bytes.len(),
+            };
+        }
+    });
+    RV_OK
+}
+
+unsafe extern "C" fn fake_new_table(
+    _cx: RvCx,
+    _list_hint: u32,
+    _field_hint: u32,
+    flags: u32,
+    out: *mut RvValue,
+) -> RvStatus {
+    let handle = with_vm(|vm| {
+        let id = vm.tables.len() as u64;
+        vm.tables.push(Table {
+            is_list: (flags & RV_TABLE_LIST) != 0,
+            entries: BTreeMap::new(),
+        });
+        val(RV_TABLE, id)
+    });
+    // SAFETY: `out` is writable.
+    unsafe { *out = handle };
+    RV_OK
+}
+
+unsafe extern "C" fn fake_mark_list(_cx: RvCx, table: RvValue) -> RvStatus {
+    if table.kind != RV_TABLE {
+        return RV_ERR_TYPE;
+    }
+    with_vm(|vm| {
+        let idx = usize::try_from(table.payload).unwrap();
+        vm.tables[idx].is_list = true;
+    });
+    RV_OK
+}
+
+unsafe extern "C" fn fake_is_list(_cx: RvCx, value: RvValue, out: *mut u32) -> RvStatus {
+    let flag = if value.kind == RV_TABLE {
+        with_vm(|vm| u32::from(vm.tables[usize::try_from(value.payload).unwrap()].is_list))
+    } else {
+        0
+    };
+    // SAFETY: `out` is writable.
+    unsafe { *out = flag };
+    RV_OK
+}
+
+unsafe extern "C" fn fake_get(
+    _cx: RvCx,
+    object: RvValue,
+    key: RvValue,
+    out: *mut RvValue,
+) -> RvStatus {
+    if object.kind != RV_TABLE {
+        return RV_ERR_TYPE;
+    }
+    with_vm(|vm| {
+        let Ok(k) = key_of(vm, key) else {
+            return RV_ERR_TYPE;
+        };
+        let idx = usize::try_from(object.payload).unwrap();
+        let found = vm.tables[idx]
+            .entries
+            .get(&k)
+            .copied()
+            .unwrap_or_else(|| val(RV_NIL, 0));
+        // SAFETY: `out` is writable.
+        unsafe { *out = found };
+        RV_OK
+    })
+}
+
+unsafe extern "C" fn fake_get_field(
+    _cx: RvCx,
+    object: RvValue,
+    name: RvStr,
+    out: *mut RvValue,
+) -> RvStatus {
+    if object.kind != RV_TABLE {
+        return RV_ERR_TYPE;
+    }
+    // SAFETY: `name` is a valid `RvStr`.
+    let name = unsafe { read_str(name) };
+    with_vm(|vm| {
+        let idx = usize::try_from(object.payload).unwrap();
+        let found = vm.tables[idx]
+            .entries
+            .get(&Key::Str(name))
+            .copied()
+            .unwrap_or_else(|| val(RV_NIL, 0));
+        // SAFETY: `out` is writable.
+        unsafe { *out = found };
+        RV_OK
+    })
+}
+
+unsafe extern "C" fn fake_set(
+    _cx: RvCx,
+    object: RvValue,
+    key: RvValue,
+    value: RvValue,
+) -> RvStatus {
+    if object.kind != RV_TABLE {
+        return RV_ERR_TYPE;
+    }
+    with_vm(|vm| {
+        let Ok(k) = key_of(vm, key) else {
+            return RV_ERR_TYPE;
+        };
+        let idx = usize::try_from(object.payload).unwrap();
+        if value.kind == RV_NIL {
+            vm.tables[idx].entries.remove(&k);
+        } else {
+            vm.tables[idx].entries.insert(k, value);
+        }
+        RV_OK
+    })
+}
+
+unsafe extern "C" fn fake_set_field(
+    _cx: RvCx,
+    object: RvValue,
+    name: RvStr,
+    value: RvValue,
+) -> RvStatus {
+    if object.kind != RV_TABLE {
+        return RV_ERR_TYPE;
+    }
+    // SAFETY: `name` is a valid `RvStr`.
+    let name = unsafe { read_str(name) };
+    with_vm(|vm| {
+        let idx = usize::try_from(object.payload).unwrap();
+        if value.kind == RV_NIL {
+            vm.tables[idx].entries.remove(&Key::Str(name));
+        } else {
+            vm.tables[idx].entries.insert(Key::Str(name), value);
+        }
+        RV_OK
+    })
+}
+
+unsafe extern "C" fn fake_raw_len(_cx: RvCx, table: RvValue, out: *mut i64) -> RvStatus {
+    if table.kind != RV_TABLE {
+        return RV_ERR_TYPE;
+    }
+    let len = with_vm(|vm| {
+        let entries = &vm.tables[usize::try_from(table.payload).unwrap()].entries;
+        let mut n = 0_i64;
+        while entries.contains_key(&Key::Int(n + 1)) {
+            n += 1;
+        }
+        n
+    });
+    // SAFETY: `out` is writable.
+    unsafe { *out = len };
+    RV_OK
+}
+
+unsafe extern "C" fn fake_iter_begin(_cx: RvCx, table: RvValue, out: *mut RvIter) -> RvStatus {
+    if table.kind != RV_TABLE {
+        return RV_ERR_TYPE;
+    }
+    let id = with_vm(|vm| {
+        let entries: Vec<(Key, RvValue)> = vm.tables[usize::try_from(table.payload).unwrap()]
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let mut items = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let kv = match k {
+                Key::Int(n) => val(RV_INTEGER, n.cast_unsigned()),
+                Key::Str(s) => {
+                    let sid = vm.strings.len() as u64;
+                    vm.strings.push(s.into_bytes());
+                    val(RV_STRING, sid)
+                }
+            };
+            items.push((kv, v));
+        }
+        let id = vm.iters.len() as u64;
+        vm.iters.push(IterState { items, pos: 0 });
+        id
+    });
+    // SAFETY: `out` is writable.
+    unsafe { *out = RvIter { bits: id } };
+    RV_OK
+}
+
+unsafe extern "C" fn fake_iter_next(
+    _cx: RvCx,
+    iter: RvIter,
+    key: *mut RvValue,
+    value: *mut RvValue,
+    done: *mut u32,
+) -> RvStatus {
+    with_vm(|vm| {
+        let st = &mut vm.iters[usize::try_from(iter.bits).unwrap()];
+        if let Some(&(k, v)) = st.items.get(st.pos) {
+            st.pos += 1;
+            // SAFETY: out pointers are writable.
+            unsafe {
+                *key = k;
+                *value = v;
+                *done = 0;
+            }
+        } else {
+            // SAFETY: out pointers are writable.
+            unsafe {
+                *key = val(RV_NIL, 0);
+                *value = val(RV_NIL, 0);
+                *done = 1;
+            }
+        }
+    });
+    RV_OK
+}
+
+unsafe extern "C" fn fake_new_function(
+    _cx: RvCx,
+    info: *const RvFunctionInfo,
+    data: *mut c_void,
+    out: *mut RvValue,
+) -> RvStatus {
+    // SAFETY: `info` is valid for this call.
+    let info = unsafe { &*info };
+    let handle = with_vm(|vm| {
+        let id = vm.funcs.len() as u64;
+        vm.funcs.push(Func {
+            call: info.call,
+            drop_fn: info.drop_fn,
+            data,
+        });
+        val(RV_FUNCTION, id)
+    });
+    // SAFETY: `out` is writable.
+    unsafe { *out = handle };
+    RV_OK
+}
+
+unsafe extern "C" fn fake_return_values(
+    _cx: RvCx,
+    values: *const RvValue,
+    count: usize,
+) -> RvStatus {
+    let slice = if values.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: `values` points to `count` valid `RvValue`s.
+        unsafe { slice::from_raw_parts(values, count) }
+    };
+    with_vm(|vm| {
+        vm.returns = slice.to_vec();
+    });
+    RV_OK
+}
+
+unsafe extern "C" fn stub_set_metatable(_cx: RvCx, _t: RvValue, _m: RvValue) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_raw_equal(_cx: RvCx, _a: RvValue, _b: RvValue, _o: *mut u32) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_call(
+    _cx: RvCx,
+    _c: RvValue,
+    _a: *const RvValue,
+    _na: usize,
+    _r: *mut RvValue,
+    _nr: usize,
+) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_new_ud(
+    _cx: RvCx,
+    _ty: *const RvUserdataType,
+    _d: *mut c_void,
+    _o: *mut RvValue,
+) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_ud_data(
+    _cx: RvCx,
+    _v: RvValue,
+    _ty: *const RvUserdataType,
+    _o: *mut *mut c_void,
+) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_get_uv(
+    _cx: RvCx,
+    _v: RvValue,
+    _ty: *const RvUserdataType,
+    _i: u32,
+    _o: *mut RvValue,
+) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_set_uv(
+    _cx: RvCx,
+    _v: RvValue,
+    _ty: *const RvUserdataType,
+    _i: u32,
+    _item: RvValue,
+) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_from_json(_cx: RvCx, _w: RvStr, _j: RvStr, _o: *mut RvValue) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn stub_to_json(_cx: RvCx, _w: RvStr, _v: RvValue, _o: *mut RvValue) -> RvStatus {
+    RV_ERR_UNSUPPORTED
+}
+
+fn fake_lua_table() -> RvLua {
+    RvLua {
+        size: u32::try_from(size_of::<RvLua>()).unwrap(),
+        reserved: 0,
+        raise: fake_raise,
+        error_message: fake_error_message,
+        clear_error: fake_clear_error,
+        check_cancel: fake_check_cancel,
+        mark: fake_mark,
+        release_to: fake_release_to,
+        new_string: fake_new_string,
+        string_bytes: fake_string_bytes,
+        new_table: fake_new_table,
+        mark_list: fake_mark_list,
+        is_list: fake_is_list,
+        get: fake_get,
+        get_field: fake_get_field,
+        raw_get: fake_get,
+        set: fake_set,
+        set_field: fake_set_field,
+        raw_len: fake_raw_len,
+        set_metatable: stub_set_metatable,
+        raw_equal: stub_raw_equal,
+        iter_begin: fake_iter_begin,
+        iter_next: fake_iter_next,
+        new_function: fake_new_function,
+        call: stub_call,
+        return_values: fake_return_values,
+        new_userdata: stub_new_ud,
+        userdata_data: stub_ud_data,
+        get_user_value: stub_get_uv,
+        set_user_value: stub_set_uv,
+        from_json: stub_from_json,
+        to_json: stub_to_json,
+    }
+}
+
+struct Harness {
+    lua: RvLua,
+    urls: RvValue,
+}
+
+impl Harness {
+    fn open() -> Self {
+        with_vm(|vm| *vm = FakeVm::default());
+        let lua = fake_lua_table();
+        let cx = RvCx { bits: 1 };
+        // SAFETY: `lua` lives for the duration of `open`.
+        let prelude = unsafe { LuaPrelude::from_raw(cx, &raw const lua) };
+        let env = prelude.new_table(0, 1, false).unwrap();
+        UrlsPack.open(&prelude, env, "urls").unwrap();
+        let urls = prelude.get_field(env, "urls").unwrap().raw();
+        assert_eq!(urls.kind, RV_TABLE);
+        Self { lua, urls }
+    }
+
+    fn str_val(text: &str) -> RvValue {
+        with_vm(|vm| {
+            let id = vm.strings.len() as u64;
+            vm.strings.push(text.as_bytes().to_vec());
+            val(RV_STRING, id)
+        })
+    }
+
+    fn read_str_val(v: RvValue) -> String {
+        assert_eq!(v.kind, RV_STRING);
+        with_vm(|vm| {
+            String::from_utf8(vm.strings[usize::try_from(v.payload).unwrap()].clone()).unwrap()
+        })
+    }
+
+    fn call(&self, name: &str, args: &[RvValue]) -> Result<Vec<RvValue>, (RvStatus, String)> {
+        let (call_fn, data) = with_vm(|vm| {
+            vm.returns.clear();
+            vm.error = None;
+            let tbl = &vm.tables[usize::try_from(self.urls.payload).unwrap()];
+            let fval = tbl.entries[&Key::Str(name.to_owned())];
+            assert_eq!(fval.kind, RV_FUNCTION);
+            let f = &vm.funcs[usize::try_from(fval.payload).unwrap()];
+            (f.call, f.data)
+        });
+        let args_ptr = if args.is_empty() {
+            ptr::null()
+        } else {
+            args.as_ptr()
+        };
+        // SAFETY: `self.lua` and `args` are valid for the call.
+        let status = unsafe {
+            call_fn(
+                RvCx { bits: 1 },
+                &raw const self.lua,
+                data,
+                args_ptr,
+                args.len(),
+            )
+        };
+        if status == RV_OK {
+            Ok(with_vm(|vm| vm.returns.clone()))
+        } else {
+            let msg = with_vm(|vm| vm.error.clone().unwrap_or_default());
+            Err((status, msg))
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        with_vm(|vm| *vm = FakeVm::default());
+    }
+}
+
+#[test]
+fn parse_and_serialize_round_trip_through_lua_tables() {
+    let h = Harness::open();
+    let input = "https://alice%3A1:p:ss@example.com:8443/a/b%2Fc?k+1=v%2B1&flag#sec%201";
+    let res = h.call("parse", &[Harness::str_val(input)]).unwrap();
+    assert_eq!(res.len(), 1);
+    let parsed = res[0];
+    assert_eq!(parsed.kind, RV_TABLE);
+
+    let serialized = h.call("serialize", &[parsed]).unwrap();
+    assert_eq!(serialized.len(), 1);
+    assert_eq!(Harness::read_str_val(serialized[0]), input);
+}
+
+#[test]
+fn parse_validate_normalize_and_resolve_return_lua_errors_on_bad_urls() {
+    let h = Harness::open();
+
+    let bad_parse = h.call("parse", &[Harness::str_val("http://[::1")]).unwrap();
+    assert_eq!(bad_parse.len(), 2);
+    assert_eq!(bad_parse[0].kind, RV_NIL);
+    assert!(Harness::read_str_val(bad_parse[1]).contains("invalid URL"));
+
+    let ok_val = h.call("validate", &[Harness::str_val("/a/b?c=1")]).unwrap();
+    assert_eq!(ok_val, vec![val(RV_BOOLEAN, 1)]);
+
+    let bad_val = h
+        .call("validate", &[Harness::str_val("http://[::1")])
+        .unwrap();
+    assert_eq!(bad_val.len(), 2);
+    assert_eq!(bad_val[0], val(RV_BOOLEAN, 0));
+    assert!(Harness::read_str_val(bad_val[1]).contains("invalid URL"));
+
+    let norm = h
+        .call(
+            "normalize",
+            &[Harness::str_val("HTTP://ExAmPlE.com:80/a/../b")],
+        )
+        .unwrap();
+    assert_eq!(Harness::read_str_val(norm[0]), "http://example.com:80/b");
+
+    let bad_norm = h
+        .call("normalize", &[Harness::str_val("http://[::1")])
+        .unwrap();
+    assert_eq!(bad_norm[0].kind, RV_NIL);
+
+    let resolved = h
+        .call(
+            "resolve",
+            &[
+                Harness::str_val("http://a/b/c/d?q#f"),
+                Harness::str_val("../g"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(Harness::read_str_val(resolved[0]), "http://a/b/g");
+
+    let bad_res = h
+        .call(
+            "resolve",
+            &[Harness::str_val("/relative"), Harness::str_val("g")],
+        )
+        .unwrap();
+    assert_eq!(bad_res[0].kind, RV_NIL);
+}
+
+#[test]
+fn wrong_argument_types_and_unknown_table_fields_raise_lua_errors() {
+    let h = Harness::open();
+
+    let (st, msg) = h.call("parse", &[val(RV_INTEGER, 42)]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.contains("expected string"));
+
+    let (st, msg) = h.call("serialize", &[val(RV_INTEGER, 42)]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.contains("expected table"));
+
+    // Table with an unknown field `hosts` fails fast.
+    let bad_tbl = with_vm(|vm| {
+        let sid = vm.strings.len() as u64;
+        vm.strings.push(b"example.com".to_vec());
+        let id = vm.tables.len() as u64;
+        let mut entries = BTreeMap::new();
+        entries.insert(Key::Str("hosts".to_owned()), val(RV_STRING, sid));
+        vm.tables.push(Table {
+            is_list: false,
+            entries,
+        });
+        val(RV_TABLE, id)
+    });
+    let (st, msg) = h.call("serialize", &[bad_tbl]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.contains("unknown field"));
+}

@@ -15,29 +15,14 @@
 //!   prelude.
 
 use runvil_plugin_sdk::{
-    BoxFuture, Pack, PackInfo, Plugin, Refusal, ToolCall, ToolError, ToolErrorKind, ToolInfo,
-    ToolOutput,
+    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PackInfo, Plugin, Refusal, ToolCall,
+    ToolError, ToolErrorKind, ToolInfo, ToolOutput,
 };
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to Lua prelude in the next commit")
-)]
+mod lua;
 mod model;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to Lua prelude in the next commit")
-)]
 mod ops;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to Lua prelude in the next commit")
-)]
 mod parse;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to Lua prelude in the next commit")
-)]
 mod serialize;
 
 /// The `urls` Plugin instance held by the Host while the Plugin is loaded.
@@ -80,6 +65,15 @@ impl Pack for UrlsPack {
                 format!("runvil/urls offers no tools; cannot call {name}"),
             ))
         })
+    }
+
+    fn open<'a>(
+        &self,
+        lua: &LuaPrelude<'a>,
+        env: LuaValue<'a>,
+        _pack_id: &str,
+    ) -> Result<(), LuaError> {
+        lua::install(lua, env)
     }
 }
 
