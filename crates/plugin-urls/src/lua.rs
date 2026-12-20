@@ -1,10 +1,13 @@
 //! Native Lua prelude bindings installing the `urls` table (`parse`,
-//! `serialize`, `validate`, `normalize`, `resolve`) via [`LuaPrelude`].
+//! `serialize`, `validate`, `normalize`, `canonical`, `dedup`, `resolve`)
+//! via [`LuaPrelude`].
 
 use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue};
 
 use crate::model::{QueryParam, UrlParts};
-use crate::ops::{normalize_url, resolve_url, validate_url};
+use crate::ops::{
+    DedupOpts, canonicalize_url, dedup_urls, normalize_url, resolve_url, validate_url,
+};
 use crate::parse::parse_url;
 use crate::serialize::serialize_url;
 
@@ -17,7 +20,7 @@ mod tests;
 /// # Errors
 /// Returns [`LuaError`] if creating the table or any of its functions fails.
 pub(crate) fn install<'a>(lua: &LuaPrelude<'a>, env: LuaValue<'a>) -> Result<(), LuaError> {
-    let table = lua.new_table(0, 5, false)?;
+    let table = lua.new_table(0, 7, false)?;
     lua.set_field(table, "parse", lua.new_function("urls.parse", lua_parse)?)?;
     lua.set_field(
         table,
@@ -34,6 +37,12 @@ pub(crate) fn install<'a>(lua: &LuaPrelude<'a>, env: LuaValue<'a>) -> Result<(),
         "normalize",
         lua.new_function("urls.normalize", lua_normalize)?,
     )?;
+    lua.set_field(
+        table,
+        "canonical",
+        lua.new_function("urls.canonical", lua_canonical)?,
+    )?;
+    lua.set_field(table, "dedup", lua.new_function("urls.dedup", lua_dedup)?)?;
     lua.set_field(
         table,
         "resolve",
@@ -89,6 +98,42 @@ fn lua_normalize<'a>(
     let input = require_string(lua, args, 0, "urls.normalize", "input")?;
     match normalize_url(&input) {
         Ok(out) => Ok(vec![lua.new_string(out)?]),
+        Err(err) => Ok(vec![LuaValue::nil(), lua.new_string(err.message())?]),
+    }
+}
+
+/// `urls.canonical(input)` -> `string` or `nil, err`.
+fn lua_canonical<'a>(
+    lua: &LuaPrelude<'a>,
+    args: &[LuaValue<'a>],
+) -> Result<Vec<LuaValue<'a>>, LuaError> {
+    let input = require_string(lua, args, 0, "urls.canonical", "input")?;
+    match canonicalize_url(&input) {
+        Ok(out) => Ok(vec![lua.new_string(out)?]),
+        Err(err) => Ok(vec![LuaValue::nil(), lua.new_string(err.message())?]),
+    }
+}
+
+/// `urls.dedup(list [, opts])` -> `string[]` or `nil, err`.
+fn lua_dedup<'a>(
+    lua: &LuaPrelude<'a>,
+    args: &[LuaValue<'a>],
+) -> Result<Vec<LuaValue<'a>>, LuaError> {
+    let list_val = require_table(args, 0, "urls.dedup", "list")?;
+    let inputs = read_string_sequence(lua, list_val, "urls.dedup", "list")?;
+    let opts = read_dedup_opts(lua, args)?;
+
+    match dedup_urls(&inputs, opts) {
+        Ok(urls) => {
+            let out_hint = u32::try_from(urls.len()).unwrap_or(u32::MAX);
+            let out = lua.new_table(out_hint, 0, true)?;
+            for (idx, url) in urls.into_iter().enumerate() {
+                let lua_idx = i64::try_from(idx + 1)
+                    .map_err(|_| LuaError::new("urls.dedup: too many URLs"))?;
+                lua.set(out, LuaValue::integer(lua_idx), lua.new_string(url)?)?;
+            }
+            Ok(vec![out])
+        }
         Err(err) => Ok(vec![LuaValue::nil(), lua.new_string(err.message())?]),
     }
 }
@@ -198,43 +243,99 @@ fn lua_to_parts<'a>(lua: &LuaPrelude<'a>, tbl: LuaValue<'a>) -> Result<UrlParts,
 
 /// Reads a sequential list of string path segments from `value`.
 fn read_segments<'a>(lua: &LuaPrelude<'a>, value: LuaValue<'a>) -> Result<Vec<String>, LuaError> {
+    read_string_sequence(lua, value, "urls.serialize", "segments")
+}
+
+/// Reads a sequential list (`1..=len` with no holes) of UTF-8 strings from `value`.
+fn read_string_sequence<'a>(
+    lua: &LuaPrelude<'a>,
+    value: LuaValue<'a>,
+    who: &str,
+    field: &str,
+) -> Result<Vec<String>, LuaError> {
     if value.kind() != LuaKind::Table {
         return Err(LuaError::new(format!(
-            "urls.serialize: expected table for segments, got {}",
+            "{who}: expected table for {field}, got {}",
             value.kind().type_name()
         )));
     }
     let len = lua.raw_len(value)?;
     let count = usize::try_from(len)
-        .map_err(|_| LuaError::new("urls.serialize: segments length is negative"))?;
+        .map_err(|_| LuaError::new(format!("{who}: {field} length is negative")))?;
 
     let mut seen = 0_usize;
     let iter = lua.iter_begin(value)?;
     while let Some((k, _)) = lua.iter_next(iter)? {
         let Some(idx) = k.as_integer() else {
-            return Err(LuaError::new(
-                "urls.serialize: segments must be a sequence with integer keys",
-            ));
+            return Err(LuaError::new(format!(
+                "{who}: {field} must be a sequence with integer keys"
+            )));
         };
         if idx < 1 || idx > len {
             return Err(LuaError::new(format!(
-                "urls.serialize: segments key {idx} is out of sequence range 1..={len}"
+                "{who}: {field} key {idx} is out of sequence range 1..={len}"
             )));
         }
         seen += 1;
     }
     if seen != count {
-        return Err(LuaError::new(
-            "urls.serialize: segments must not have holes",
-        ));
+        return Err(LuaError::new(format!("{who}: {field} must not have holes")));
     }
 
+    let elem_label = format!("{field} element");
     let mut out = Vec::with_capacity(count);
     for idx in 1..=len {
         let item = lua.raw_get(value, LuaValue::integer(idx))?;
-        out.push(expect_string(lua, item, "segments element")?);
+        out.push(expect_string_for(lua, item, who, &elem_label)?);
     }
     Ok(out)
+}
+
+/// Reads optional `opts` (arg 1) for `urls.dedup(list [, opts])`.
+fn read_dedup_opts<'a>(lua: &LuaPrelude<'a>, args: &[LuaValue<'a>]) -> Result<DedupOpts, LuaError> {
+    let mut opts = DedupOpts::default();
+    let Some(&val) = args.get(1) else {
+        return Ok(opts);
+    };
+    match val.kind() {
+        LuaKind::Nil => Ok(opts),
+        LuaKind::Boolean => {
+            opts.canonicalize = val.as_boolean().unwrap_or(true);
+            Ok(opts)
+        }
+        LuaKind::Table => {
+            let iter = lua.iter_begin(val)?;
+            while let Some((key, field_val)) = lua.iter_next(iter)? {
+                if key.kind() != LuaKind::String {
+                    return Err(LuaError::new(format!(
+                        "urls.dedup: opts keys must be strings, got {}",
+                        key.kind().type_name()
+                    )));
+                }
+                let name = lua.string_str(key)?;
+                match name.as_str() {
+                    "canonicalize" => {
+                        opts.canonicalize =
+                            expect_bool_for(field_val, "urls.dedup", "opts.canonicalize")?;
+                    }
+                    "drop_invalid" => {
+                        opts.drop_invalid =
+                            expect_bool_for(field_val, "urls.dedup", "opts.drop_invalid")?;
+                    }
+                    other => {
+                        return Err(LuaError::new(format!(
+                            "urls.dedup: unknown option {other:?}"
+                        )));
+                    }
+                }
+            }
+            Ok(opts)
+        }
+        kind => Err(LuaError::new(format!(
+            "urls.dedup: expected boolean or table for opts, got {}",
+            kind.type_name()
+        ))),
+    }
 }
 
 /// Reads a sequential list of `{ key = string, value = string? }` param tables.
@@ -344,26 +445,41 @@ fn require_table<'a>(
     Ok(val)
 }
 
-/// Requires `value` to be a UTF-8 string.
+/// Requires `value` to be a UTF-8 string for `urls.serialize`.
 fn expect_string<'a>(
     lua: &LuaPrelude<'a>,
     value: LuaValue<'a>,
     field: &str,
 ) -> Result<String, LuaError> {
+    expect_string_for(lua, value, "urls.serialize", field)
+}
+
+/// Requires `value` to be a UTF-8 string, attributing errors to `who`.
+fn expect_string_for<'a>(
+    lua: &LuaPrelude<'a>,
+    value: LuaValue<'a>,
+    who: &str,
+    field: &str,
+) -> Result<String, LuaError> {
     if value.kind() != LuaKind::String {
         return Err(LuaError::new(format!(
-            "urls.serialize: expected string for {field}, got {}",
+            "{who}: expected string for {field}, got {}",
             value.kind().type_name()
         )));
     }
     lua.string_str(value)
 }
 
-/// Requires `value` to be a boolean.
+/// Requires `value` to be a boolean for `urls.serialize`.
 fn expect_bool(value: LuaValue<'_>, field: &str) -> Result<bool, LuaError> {
+    expect_bool_for(value, "urls.serialize", field)
+}
+
+/// Requires `value` to be a boolean, attributing errors to `who`.
+fn expect_bool_for(value: LuaValue<'_>, who: &str, field: &str) -> Result<bool, LuaError> {
     value.as_boolean().ok_or_else(|| {
         LuaError::new(format!(
-            "urls.serialize: expected boolean for {field}, got {}",
+            "{who}: expected boolean for {field}, got {}",
             value.kind().type_name()
         ))
     })

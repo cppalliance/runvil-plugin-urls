@@ -1,7 +1,7 @@
 //! `plugin-urls` - the `urls` Plugin for runvil. It inserts one Pack,
 //! `runvil/urls`, which installs a native Lua prelude providing the `urls`
 //! table for RFC 3986 URL parsing, serialization, validation, normalization,
-//! and relative-reference resolution.
+//! canonicalization, deduplication, and relative-reference resolution.
 //!
 //! `cargo build -p plugin-urls --release` writes `plugin_urls.dll` on
 //! Windows, `libplugin_urls.so` on Linux, and `libplugin_urls.dylib` on

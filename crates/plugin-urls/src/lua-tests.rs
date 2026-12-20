@@ -1,4 +1,4 @@
-//! End-to-end tests of `UrlsPack::open` and all five `urls.*` functions
+//! End-to-end tests of `UrlsPack::open` and all seven `urls.*` functions
 //! through an in-memory `RvLua` fake.
 
 #![expect(
@@ -555,6 +555,55 @@ impl Harness {
         })
     }
 
+    fn str_list(items: &[&str]) -> RvValue {
+        with_vm(|vm| {
+            let mut entries = BTreeMap::new();
+            for (idx, text) in items.iter().enumerate() {
+                let sid = vm.strings.len() as u64;
+                vm.strings.push(text.as_bytes().to_vec());
+                let lua_idx = i64::try_from(idx + 1).unwrap();
+                entries.insert(Key::Int(lua_idx), val(RV_STRING, sid));
+            }
+            let id = vm.tables.len() as u64;
+            vm.tables.push(Table {
+                is_list: true,
+                entries,
+            });
+            val(RV_TABLE, id)
+        })
+    }
+
+    fn read_str_list(v: RvValue) -> Vec<String> {
+        assert_eq!(v.kind, RV_TABLE);
+        with_vm(|vm| {
+            let tbl = &vm.tables[usize::try_from(v.payload).unwrap()];
+            assert!(tbl.is_list, "expected marked Lua array");
+            let mut out = Vec::with_capacity(tbl.entries.len());
+            for idx in 1..=i64::try_from(tbl.entries.len()).unwrap() {
+                let item = tbl.entries[&Key::Int(idx)];
+                assert_eq!(item.kind, RV_STRING);
+                let bytes = &vm.strings[usize::try_from(item.payload).unwrap()];
+                out.push(String::from_utf8(bytes.clone()).unwrap());
+            }
+            out
+        })
+    }
+
+    fn opts_table(fields: &[(&str, RvValue)]) -> RvValue {
+        with_vm(|vm| {
+            let mut entries = BTreeMap::new();
+            for &(k, v) in fields {
+                entries.insert(Key::Str(k.to_owned()), v);
+            }
+            let id = vm.tables.len() as u64;
+            vm.tables.push(Table {
+                is_list: false,
+                entries,
+            });
+            val(RV_TABLE, id)
+        })
+    }
+
     fn call(&self, name: &str, args: &[RvValue]) -> Result<Vec<RvValue>, (RvStatus, String)> {
         let (call_fn, data) = with_vm(|vm| {
             vm.returns.clear();
@@ -689,4 +738,214 @@ fn wrong_argument_types_and_unknown_table_fields_raise_lua_errors() {
     let (st, msg) = h.call("serialize", &[bad_tbl]).unwrap_err();
     assert_eq!(st, RV_ERR_LUA);
     assert!(msg.contains("unknown field"));
+}
+
+#[test]
+fn canonical_normalizes_strips_ports_fragments_and_trackers() {
+    let h = Harness::open();
+
+    let cases = [
+        ("https://example.com", "https://example.com/"),
+        (
+            "HTTP://ExAmPlE.com:80/a/b/../c/%7euser/%2f#top",
+            "http://example.com/a/c/~user/%2F",
+        ),
+        ("https://example.com:443/#section", "https://example.com/"),
+        ("http://example.com:8080#frag", "http://example.com:8080/"),
+        (
+            "https://example.com?utm_source=x&id=D000031992&fbclid=1&gclid=2&page=2&srsltid=3&msclkid=4&igshid=5#s",
+            "https://example.com/?id=D000031992&page=2",
+        ),
+        (
+            "https://example.com/path?utm_medium=email&fbclid=abc",
+            "https://example.com/path",
+        ),
+        ("https://example.com/path?", "https://example.com/path"),
+        (
+            "../rel/%7epage?utm_term=z&keep=1#frag",
+            "../rel/~page?keep=1",
+        ),
+    ];
+    for (input, expected) in cases {
+        let res = h.call("canonical", &[Harness::str_val(input)]).unwrap();
+        assert_eq!(res.len(), 1, "expected 1 return for {input:?}");
+        assert_eq!(Harness::read_str_val(res[0]), expected, "for {input:?}");
+    }
+
+    let bad = h
+        .call("canonical", &[Harness::str_val("http://[::1")])
+        .unwrap();
+    assert_eq!(bad.len(), 2);
+    assert_eq!(bad[0].kind, RV_NIL);
+    assert!(Harness::read_str_val(bad[1]).contains("invalid URL"));
+
+    let (st, msg) = h.call("canonical", &[val(RV_INTEGER, 7)]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(
+        msg,
+        "urls.canonical: expected string for input, got integer"
+    );
+}
+
+#[test]
+fn dedup_collapses_canonical_duplicates_and_respects_canonicalize_false() {
+    let h = Harness::open();
+
+    let empty = h.call("dedup", &[Harness::str_list(&[])]).unwrap();
+    assert_eq!(Harness::read_str_list(empty[0]), Vec::<String>::new());
+
+    let list = Harness::str_list(&[
+        "https://Example.com",
+        "https://example.com:443/#top",
+        "https://example.com/p?id=D000031992&utm_source=x&page=2",
+        "https://example.com/?utm_source=x&srsltid=y",
+        "http://example.com:8080/",
+    ]);
+    let res = h.call("dedup", &[list]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(res[0]),
+        vec![
+            "https://example.com/",
+            "https://example.com/p?id=D000031992&page=2",
+            "http://example.com:8080/",
+        ]
+    );
+
+    // Explicit `nil` opts matches omitted opts.
+    let res_nil = h.call("dedup", &[list, val(RV_NIL, 0)]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(res_nil[0]),
+        Harness::read_str_list(res[0])
+    );
+
+    // Boolean `false` and `{ canonicalize = false }` preserve `#fragment` and explicit ports.
+    let frags = Harness::str_list(&[
+        "https://Example.com/#top",
+        "https://example.com/#top",
+        "https://example.com/#bottom",
+        "https://example.com:443/#top",
+    ]);
+    let expected_lossless = vec![
+        "https://example.com/#top",
+        "https://example.com/#bottom",
+        "https://example.com:443/#top",
+    ];
+    let by_bool = h.call("dedup", &[frags, val(RV_BOOLEAN, 0)]).unwrap();
+    assert_eq!(Harness::read_str_list(by_bool[0]), expected_lossless);
+
+    let opts_tbl = Harness::opts_table(&[("canonicalize", val(RV_BOOLEAN, 0))]);
+    let by_tbl = h.call("dedup", &[frags, opts_tbl]).unwrap();
+    assert_eq!(Harness::read_str_list(by_tbl[0]), expected_lossless);
+
+    let by_bool_true = h.call("dedup", &[list, val(RV_BOOLEAN, 1)]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(by_bool_true[0]),
+        Harness::read_str_list(res[0])
+    );
+}
+
+#[test]
+fn dedup_handles_invalid_urls_and_rejects_bad_arguments() {
+    let h = Harness::open();
+
+    let with_bad = Harness::str_list(&[
+        "https://example.com",
+        "http://[::1",
+        "https://EXAMPLE.com/#frag",
+    ]);
+    let default_err = h.call("dedup", &[with_bad]).unwrap();
+    assert_eq!(default_err.len(), 2);
+    assert_eq!(default_err[0].kind, RV_NIL);
+    assert!(
+        Harness::read_str_val(default_err[1]).starts_with("invalid URL at index 2: "),
+        "got {:?}",
+        Harness::read_str_val(default_err[1])
+    );
+
+    let drop_opts = Harness::opts_table(&[("drop_invalid", val(RV_BOOLEAN, 1))]);
+    let dropped = h.call("dedup", &[with_bad, drop_opts]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(dropped[0]),
+        vec!["https://example.com/"]
+    );
+
+    let lossless_drop = Harness::opts_table(&[
+        ("canonicalize", val(RV_BOOLEAN, 0)),
+        ("drop_invalid", val(RV_BOOLEAN, 1)),
+    ]);
+    let dropped_lossless = h.call("dedup", &[with_bad, lossless_drop]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(dropped_lossless[0]),
+        vec!["https://example.com", "https://example.com/#frag"]
+    );
+
+    // Non-table list.
+    let (st, msg) = h.call("dedup", &[Harness::str_val("nope")]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(msg, "urls.dedup: expected table for list, got string");
+
+    // Sparse table with a hole at index 2.
+    let holey = with_vm(|vm| {
+        let s1 = vm.strings.len() as u64;
+        vm.strings.push(b"https://a.example/".to_vec());
+        let s3 = vm.strings.len() as u64;
+        vm.strings.push(b"https://b.example/".to_vec());
+        let mut entries = BTreeMap::new();
+        entries.insert(Key::Int(1), val(RV_STRING, s1));
+        entries.insert(Key::Int(3), val(RV_STRING, s3));
+        let id = vm.tables.len() as u64;
+        vm.tables.push(Table {
+            is_list: true,
+            entries,
+        });
+        val(RV_TABLE, id)
+    });
+    let (st, msg) = h.call("dedup", &[holey]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.starts_with("urls.dedup: list "));
+
+    // Non-string element in list.
+    let bad_elem = with_vm(|vm| {
+        let mut entries = BTreeMap::new();
+        entries.insert(Key::Int(1), val(RV_INTEGER, 99));
+        let id = vm.tables.len() as u64;
+        vm.tables.push(Table {
+            is_list: true,
+            entries,
+        });
+        val(RV_TABLE, id)
+    });
+    let (st, msg) = h.call("dedup", &[bad_elem]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(
+        msg,
+        "urls.dedup: expected string for list element, got integer"
+    );
+
+    // Bad opts type, unknown opts key, non-string opts key, and non-boolean opts value.
+    let empty = Harness::str_list(&[]);
+    let (st, msg) = h.call("dedup", &[empty, val(RV_INTEGER, 1)]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(
+        msg,
+        "urls.dedup: expected boolean or table for opts, got integer"
+    );
+
+    let unknown_opt = Harness::opts_table(&[("keep_frag", val(RV_BOOLEAN, 1))]);
+    let (st, msg) = h.call("dedup", &[empty, unknown_opt]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.contains("unknown option"));
+
+    let bad_opt_val = Harness::opts_table(&[("canonicalize", val(RV_INTEGER, 1))]);
+    let (st, msg) = h.call("dedup", &[empty, bad_opt_val]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(
+        msg,
+        "urls.dedup: expected boolean for opts.canonicalize, got integer"
+    );
+
+    let int_key_opts = Harness::str_list(&["https://example.com"]);
+    let (st, msg) = h.call("dedup", &[empty, int_key_opts]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(msg, "urls.dedup: opts keys must be strings, got integer");
 }

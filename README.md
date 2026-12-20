@@ -9,7 +9,7 @@ The Plugin inserts one Pack, `runvil/urls`, which installs a native Lua prelude 
 
 ## Lua API
 
-Wrong argument types raise a Lua error. Invalid URL syntax in `parse`, `validate`, `normalize`, and `resolve` returns a Lua error value (`nil, err` or `false, err`) so scripts can inspect untrusted URLs without `pcall`.
+Wrong argument types raise a Lua error. Invalid URL syntax in `parse`, `validate`, `normalize`, `canonical`, `dedup`, and `resolve` returns a Lua error value (`nil, err` or `false, err`) so scripts can inspect untrusted URLs without `pcall`.
 
 | Function | Returns | Description |
 |---|---|---|
@@ -17,6 +17,8 @@ Wrong argument types raise a Lua error. Invalid URL syntax in `parse`, `validate
 | `urls.serialize(tbl)` | `string` | Serializes a plain URL table back into a valid RFC 3986 URI or relative reference with uppercase percent-encoding and automatic path shielding |
 | `urls.validate(input)` | `true` or `false, err` | Validates an RFC 3986 URI or relative reference |
 | `urls.normalize(input)` | `string` or `nil, err` | Applies RFC 3986 section 6.2.2 syntax-based normalization (preserving explicit ports) |
+| `urls.canonical(input)` | `string` or `nil, err` | Canonicalizes an RFC 3986 URI or relative reference (syntax normalization, `#fragment` and `http`:80/`https`:443 default-port removal, `/` root path on `http`/`https`, and tracking query parameter stripping) |
+| `urls.dedup(list [, opts])` | `string[]` or `nil, err` | Deduplicates a sequence of URL strings in first-seen order (`opts`: boolean `canonicalize`, or `{ canonicalize = true, drop_invalid = false }`) |
 | `urls.resolve(base, ref)` | `string` or `nil, err` | Resolves an RFC 3986 relative reference against an absolute base URI (RFC 3986 section 5.2) |
 
 ### Table Shape
