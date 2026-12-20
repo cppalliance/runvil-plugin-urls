@@ -9,16 +9,17 @@ The Plugin inserts one Pack, `runvil/urls`, which installs a native Lua prelude 
 
 ## Lua API
 
-Wrong argument types raise a Lua error. Invalid URL syntax in `parse`, `validate`, `normalize`, `canonical`, `dedup`, and `resolve` returns a Lua error value (`nil, err` or `false, err`) so scripts can inspect untrusted URLs without `pcall`.
+Wrong argument types raise a Lua error. Invalid URL syntax or policy failure in `parse`, `validate`, `is_public_web`, `normalize`, `canonical`, `dedup`, and `resolve` returns a Lua error value (`nil, err` or `false, err`) so scripts can inspect untrusted URLs without `pcall`.
 
 | Function | Returns | Description |
 |---|---|---|
 | `urls.parse(input)` | `table` or `nil, err` | Parses an RFC 3986 URI or relative reference into a plain Lua data table using Boost.URL's 1:1 `segments` + `path_absolute` and `params` mapping |
 | `urls.serialize(tbl)` | `string` | Serializes a plain URL table back into a valid RFC 3986 URI or relative reference with uppercase percent-encoding and automatic path shielding |
 | `urls.validate(input)` | `true` or `false, err` | Validates an RFC 3986 URI or relative reference |
+| `urls.is_public_web(input)` | `true` or `false, err` | Checks that `input` is an absolute `http` or `https` URL (at most 2048 characters, default or `80`/`443` port, and a multi-label public DNS host) and rejects userinfo, IP literals, and reserved or internal domains |
 | `urls.normalize(input)` | `string` or `nil, err` | Applies RFC 3986 section 6.2.2 syntax-based normalization (preserving explicit ports) |
 | `urls.canonical(input)` | `string` or `nil, err` | Canonicalizes an RFC 3986 URI or relative reference (syntax normalization, `#fragment` and `http`:80/`https`:443 default-port removal, `/` root path on `http`/`https`, and tracking query parameter stripping) |
-| `urls.dedup(list [, opts])` | `string[]` or `nil, err` | Deduplicates a sequence of URL strings in first-seen order (`opts`: boolean `canonicalize`, or `{ canonicalize = true, drop_invalid = false }`) |
+| `urls.dedup(list [, opts])` | `string[]` or `nil, err` | Deduplicates a sequence of URL strings in first-seen order (`opts`: boolean `canonicalize`, or `{ canonicalize = true, drop_invalid = false, public_only = false }`) |
 | `urls.resolve(base, ref)` | `string` or `nil, err` | Resolves an RFC 3986 relative reference against an absolute base URI (RFC 3986 section 5.2) |
 
 ### Table Shape
