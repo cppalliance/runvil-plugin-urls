@@ -1,12 +1,13 @@
 //! Native Lua prelude bindings installing the `urls` table (`parse`,
-//! `serialize`, `validate`, `normalize`, `canonical`, `dedup`, `resolve`)
-//! via [`LuaPrelude`].
+//! `serialize`, `validate`, `is_public_web`, `normalize`, `canonical`,
+//! `dedup`, `resolve`) via [`LuaPrelude`].
 
 use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue};
 
 use crate::model::{QueryParam, UrlParts};
 use crate::ops::{
-    DedupOpts, canonicalize_url, dedup_urls, normalize_url, resolve_url, validate_url,
+    DedupOpts, canonicalize_url, dedup_urls, is_public_web_url, normalize_url, resolve_url,
+    validate_url,
 };
 use crate::parse::parse_url;
 use crate::serialize::serialize_url;
@@ -20,7 +21,7 @@ mod tests;
 /// # Errors
 /// Returns [`LuaError`] if creating the table or any of its functions fails.
 pub(crate) fn install<'a>(lua: &LuaPrelude<'a>, env: LuaValue<'a>) -> Result<(), LuaError> {
-    let table = lua.new_table(0, 7, false)?;
+    let table = lua.new_table(0, 8, false)?;
     lua.set_field(table, "parse", lua.new_function("urls.parse", lua_parse)?)?;
     lua.set_field(
         table,
@@ -31,6 +32,11 @@ pub(crate) fn install<'a>(lua: &LuaPrelude<'a>, env: LuaValue<'a>) -> Result<(),
         table,
         "validate",
         lua.new_function("urls.validate", lua_validate)?,
+    )?;
+    lua.set_field(
+        table,
+        "is_public_web",
+        lua.new_function("urls.is_public_web", lua_is_public_web)?,
     )?;
     lua.set_field(
         table,
@@ -82,6 +88,21 @@ fn lua_validate<'a>(
 ) -> Result<Vec<LuaValue<'a>>, LuaError> {
     let input = require_string(lua, args, 0, "urls.validate", "input")?;
     match validate_url(&input) {
+        Ok(()) => Ok(vec![LuaValue::boolean(true)]),
+        Err(err) => Ok(vec![
+            LuaValue::boolean(false),
+            lua.new_string(err.message())?,
+        ]),
+    }
+}
+
+/// `urls.is_public_web(input)` -> `true` or `false, err`.
+fn lua_is_public_web<'a>(
+    lua: &LuaPrelude<'a>,
+    args: &[LuaValue<'a>],
+) -> Result<Vec<LuaValue<'a>>, LuaError> {
+    let input = require_string(lua, args, 0, "urls.is_public_web", "input")?;
+    match is_public_web_url(&input) {
         Ok(()) => Ok(vec![LuaValue::boolean(true)]),
         Err(err) => Ok(vec![
             LuaValue::boolean(false),
@@ -321,6 +342,10 @@ fn read_dedup_opts<'a>(lua: &LuaPrelude<'a>, args: &[LuaValue<'a>]) -> Result<De
                     "drop_invalid" => {
                         opts.drop_invalid =
                             expect_bool_for(field_val, "urls.dedup", "opts.drop_invalid")?;
+                    }
+                    "public_only" => {
+                        opts.public_only =
+                            expect_bool_for(field_val, "urls.dedup", "opts.public_only")?;
                     }
                     other => {
                         return Err(LuaError::new(format!(

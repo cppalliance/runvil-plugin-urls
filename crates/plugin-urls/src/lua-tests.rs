@@ -1,4 +1,4 @@
-//! End-to-end tests of `UrlsPack::open` and all seven `urls.*` functions
+//! End-to-end tests of `UrlsPack::open` and all eight `urls.*` functions
 //! through an in-memory `RvLua` fake.
 
 #![expect(
@@ -948,4 +948,171 @@ fn dedup_handles_invalid_urls_and_rejects_bad_arguments() {
     let (st, msg) = h.call("dedup", &[empty, int_key_opts]).unwrap_err();
     assert_eq!(st, RV_ERR_LUA);
     assert_eq!(msg, "urls.dedup: opts keys must be strings, got integer");
+}
+
+#[test]
+fn is_public_web_admits_public_urls_and_rejects_ssrf_or_internal_targets() {
+    let h = Harness::open();
+
+    for good in [
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019323000106/aapl-20230930.htm",
+        "https://en.wikipedia.org/wiki/Bloomberg_L.P.",
+        "http://example-site.co.uk:80/path",
+        "https://sub.domain.org:443/a?b=1#c",
+    ] {
+        let res = h.call("is_public_web", &[Harness::str_val(good)]).unwrap();
+        assert_eq!(res, vec![val(RV_BOOLEAN, 1)], "for {good:?}");
+    }
+
+    let rejected: &[(&str, &str)] = &[
+        (
+            "https://%6c%6f%63%61%6c%68%6f%73%74/",
+            "host must be a multi-label public domain",
+        ),
+        (
+            "https://foo.%6c%6f%63%61%6c/",
+            "reserved or internal domain is not allowed",
+        ),
+        ("https://[::1]/", "IP-literal hosts are not allowed"),
+        (
+            "https://[::ffff:127.0.0.1]/",
+            "IP-literal hosts are not allowed",
+        ),
+        ("https://0177.0.0.1/", "IP-literal hosts are not allowed"),
+        ("https://0x7f000001/", "IP-literal hosts are not allowed"),
+        ("https://127.0.0.0x1/", "IP-literal hosts are not allowed"),
+        ("https://2130706433/", "IP-literal hosts are not allowed"),
+        ("https://127.1/", "IP-literal hosts are not allowed"),
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            "IP-literal hosts are not allowed",
+        ),
+        (
+            "https://metadata.internal/",
+            "reserved or internal domain is not allowed",
+        ),
+        (
+            "https://printer.local/",
+            "reserved or internal domain is not allowed",
+        ),
+        (
+            "https://router.home.arpa/",
+            "reserved or internal domain is not allowed",
+        ),
+        (
+            "https://10.0.0.1.in-addr.arpa/",
+            "reserved or internal domain is not allowed",
+        ),
+        (
+            "https://hidden.onion/",
+            "reserved or internal domain is not allowed",
+        ),
+        (
+            "https://localhost/",
+            "host must be a multi-label public domain",
+        ),
+        (
+            "https://app.localhost/",
+            "reserved or internal domain is not allowed",
+        ),
+        (
+            "https://admin:secret@bloomberg.com/",
+            "URL must not contain userinfo credentials",
+        ),
+        ("ftp://bloomberg.com/file", "scheme must be http or https"),
+        ("javascript:alert(1)", "scheme must be http or https"),
+        ("file:///etc/passwd", "scheme must be http or https"),
+        ("https://bloomberg.com:8080/", "port must be 80 or 443"),
+    ];
+    for &(input, expected_reason) in rejected {
+        let res = h.call("is_public_web", &[Harness::str_val(input)]).unwrap();
+        assert_eq!(res.len(), 2, "expected (false, err) for {input:?}");
+        assert_eq!(res[0], val(RV_BOOLEAN, 0), "for {input:?}");
+        assert_eq!(
+            Harness::read_str_val(res[1]),
+            expected_reason,
+            "for {input:?}"
+        );
+    }
+
+    let (st, msg) = h.call("is_public_web", &[val(RV_INTEGER, 9)]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(
+        msg,
+        "urls.is_public_web: expected string for input, got integer"
+    );
+    let (st_nil, msg_nil) = h.call("is_public_web", &[]).unwrap_err();
+    assert_eq!(st_nil, RV_ERR_LUA);
+    assert_eq!(
+        msg_nil,
+        "urls.is_public_web: expected string for input, got nil"
+    );
+}
+
+#[test]
+fn dedup_public_only_option_filters_mixed_list_and_validates_option_type() {
+    let h = Harness::open();
+
+    let mixed = Harness::str_list(&[
+        "https://www.sec.gov/Archives/edgar?utm_source=feed#sec",
+        "https://WWW.SEC.GOV:443/Archives/edgar",
+        "https://%6c%6f%63%61%6c%68%6f%73%74/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://0177.0.0.1/",
+        "https://0x7f000001/",
+        "https://router.home.arpa/",
+        "https://hidden.onion/",
+        "https://admin:secret@bloomberg.com/",
+        "https://bloomberg.com:8080/",
+        "file:///etc/passwd",
+        "http://[::1",
+        "https://en.wikipedia.org/wiki/Bloomberg_L.P.?fbclid=123#top",
+        "http://example-site.co.uk:80/path",
+    ]);
+
+    let filter_opts = Harness::opts_table(&[
+        ("canonicalize", val(RV_BOOLEAN, 1)),
+        ("public_only", val(RV_BOOLEAN, 1)),
+        ("drop_invalid", val(RV_BOOLEAN, 1)),
+    ]);
+    let filtered = h.call("dedup", &[mixed, filter_opts]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(filtered[0]),
+        vec![
+            "https://www.sec.gov/Archives/edgar",
+            "https://en.wikipedia.org/wiki/Bloomberg_L.P.",
+            "http://example-site.co.uk/path",
+        ]
+    );
+
+    let strict_opts = Harness::opts_table(&[
+        ("public_only", val(RV_BOOLEAN, 1)),
+        ("drop_invalid", val(RV_BOOLEAN, 0)),
+    ]);
+    let strict_non_public = h.call("dedup", &[mixed, strict_opts]).unwrap();
+    assert_eq!(strict_non_public.len(), 2);
+    assert_eq!(strict_non_public[0].kind, RV_NIL);
+    assert_eq!(
+        Harness::read_str_val(strict_non_public[1]),
+        "non-public URL at index 3: host must be a multi-label public domain"
+    );
+
+    let with_syntax_err = Harness::str_list(&["https://www.sec.gov/", "http://[::1"]);
+    let strict_syntax = h.call("dedup", &[with_syntax_err, strict_opts]).unwrap();
+    assert_eq!(strict_syntax.len(), 2);
+    assert_eq!(strict_syntax[0].kind, RV_NIL);
+    assert!(
+        Harness::read_str_val(strict_syntax[1])
+            .starts_with("invalid URL at index 2: invalid URL at byte ")
+    );
+
+    let bad_pub_opt = Harness::opts_table(&[("public_only", Harness::str_val("true"))]);
+    let (st, msg) = h
+        .call("dedup", &[Harness::str_list(&[]), bad_pub_opt])
+        .unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(
+        msg,
+        "urls.dedup: expected boolean for opts.public_only, got string"
+    );
 }
