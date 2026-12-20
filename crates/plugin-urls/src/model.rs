@@ -40,7 +40,8 @@ pub(crate) struct UrlParts {
     pub(crate) fragment: Option<String>,
 }
 
-/// Why a URL parse, serialize, validate, normalize, or resolve operation failed.
+/// Why a URL parse, serialize, validate, normalize, canonicalize, deduplicate,
+/// or resolve operation failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UrlError {
     message: String,
