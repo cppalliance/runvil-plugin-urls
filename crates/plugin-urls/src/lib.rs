@@ -35,7 +35,7 @@ impl Plugin for Urls {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const PACKS: &'static [PackInfo] = &[PackInfo::new("runvil/urls")
         .description("Parses, serializes, validates, normalizes, and resolves RFC 3986 URLs")
-        .help(include_str!("../HELP.md"))];
+        .help(include_str!("../../../docs/plugin-urls.md"))];
 
     fn load() -> Result<Urls, Refusal> {
         Ok(Urls)
@@ -121,7 +121,7 @@ mod tests {
         let loaded = testing::load::<Urls>().unwrap();
         assert_eq!(
             loaded.pack_help("runvil/urls").unwrap(),
-            include_str!("../HELP.md")
+            include_str!("../../../docs/plugin-urls.md")
         );
         assert_eq!(loaded.tool_help("runvil/urls", "any").unwrap(), "");
     }
