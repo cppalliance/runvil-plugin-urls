@@ -16,6 +16,7 @@ The `urls` Plugin for runvil, built as a dynamic library (`cdylib`) and linkable
 - No process-global state (`clippy.toml` bans `std::panic::set_hook`), no threads, and no panics across the C boundary.
 - Error messages are concise, factual, and self-contained for a model or Lua author to read.
 - Behavior changes ship with tests in the same commit.
+- Whenever the `urls` native Lua prelude changes (functions, options, fields, errors, or behavior), update `crates/plugin-urls/HELP.md` in the same change (max 128 KiB, Markdown headings starting at `#`).
 
 ## Verification
 
