@@ -38,6 +38,14 @@ Tracking keys match after unreserved decoding, ignoring ASCII case. They include
 
 `urls.dedup` returns **transformed strings**. Pass a contiguous 1-based array and optional boolean fields.
 
+Copy lists from `args` or `var` first. A direct call can report a nil element even for valid strings.
+
+```lua
+local links = {}
+for i, url in ipairs(args.links) do links[i] = url end
+return json.encode(urls.dedup(links))
+```
+
 | Option | Default | Effect |
 |---|---|---|
 | `canonicalize` | `true` | Use canonical keys. Set false for normalized keys. A boolean second argument sets this option alone. |
@@ -95,6 +103,8 @@ return urls.serialize(parts)  -- https://example.org/a%2Fb?q=a+b
 ```
 
 Serialization rebuilds encoded text from decoded values. Preserve the original string when spelling matters, especially for signed queries. Escapes use uppercase hex. A registered name that decodes to a leading `[` (such as `%5Btest`) is interpreted as an IP literal on serialization and can raise.
+
+If you save parsed parts in `var`, restore ordinary Lua tables with `urls.serialize(json.decode(json.encode(var.parts)))`. Passing `var.parts` directly can fail on nonempty `segments` or `params`.
 
 ### Fields
 
