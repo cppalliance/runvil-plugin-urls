@@ -24,11 +24,11 @@ if not link then return err end
 return urls.canonical(link)  -- https://example.org/Guide?a=2
 ```
 
-**Resolve** discards the base fragment and applies RFC 3986 §5.2. The base must be absolute. Errors identify the invalid base or reference and byte position, or explain why resolution failed, for example with an opaque `mailto:` base.
+**Resolve** discards the base fragment and applies RFC 3986 section 5.2. The base must be absolute. Errors identify the invalid base or reference and byte position, or explain why resolution failed, for example with an opaque `mailto:` base.
 
-**Normalize** applies RFC 3986 §6.2.2. It lowercases the scheme and host, decodes unreserved characters (`%7e` → `~`), uppercases remaining escapes (`%2f` → `%2F`), resolves dot segments and compresses IPv6 literals. It keeps explicit ports, fragments, query parameters and empty paths.
+**Normalize** applies RFC 3986 section 6.2.2. It lowercases the scheme and host, decodes unreserved characters (`%7e` -> `~`), uppercases remaining escapes (`%2f` -> `%2F`), resolves dot segments and compresses IPv6 literals. It keeps explicit ports, fragments, query parameters and empty paths.
 
-**Canonical** removes the fragment, normalizes, then removes HTTP port 80 and HTTPS port 443. Other ports stay. An empty HTTP(S) authority path becomes `/`. It drops empty query segments and tracking keys, omitting `?` when none remain. Remaining parameters keep their order. A relative reference can become empty (`?igshid=abc#top` → `""`).
+**Canonical** removes the fragment, normalizes, then removes HTTP port 80 and HTTPS port 443. Other ports stay. An empty HTTP(S) authority path becomes `/`. It drops empty query segments and tracking keys, omitting `?` when none remain. Remaining parameters keep their order. A relative reference can become empty (`?igshid=abc#top` -> `""`).
 
 Tracking keys match after unreserved decoding, ignoring ASCII case. They include every `utm_` prefix and these exact names:
 
@@ -71,12 +71,12 @@ return json.encode(originals)
 2. Scheme `http` or `https` (ASCII case-insensitive), an authority and no userinfo, even empty `@`.
 3. Port absent, empty, 80 or 443, then a nonempty host.
 4. No IP literals, including IPvFuture. After unreserved decoding and ASCII lowercasing, the check rejects dotted, octal, decimal, hexadecimal and shorthand IPv4 forms, including a numeric or hexadecimal final label and an optional trailing dot.
-5. After removing one trailing root dot, a domain of 1–253 bytes with at least two labels. Each label has 1–63 ASCII letters, digits or hyphens, with no leading or trailing hyphen. Punycode is accepted.
+5. After removing one trailing root dot, a domain of 1-253 bytes with at least two labels. Each label has 1-63 ASCII letters, digits or hyphens, with no leading or trailing hyphen. Punycode is accepted.
 6. The final label must be outside this reserved set: `localhost`, `local`, `internal`, `intranet`, `lan`, `corp`, `home`, `localdomain`, `onion`, `invalid`, `test`, `example`, `arpa`.
 
 ## Parse and serialize
 
-`urls.parse` returns a plain table. It returns `nil, err` for invalid syntax, a port outside 0–65535 or percent escapes decoding to invalid UTF-8. `urls.serialize` raises for malformed parts, including an out-of-range port, unknown fields or non-string field names.
+`urls.parse` returns a plain table. It returns `nil, err` for invalid syntax, a port outside 0-65535 or percent escapes decoding to invalid UTF-8. `urls.serialize` raises for malformed parts, including an out-of-range port, unknown fields or non-string field names.
 
 ```lua
 local parts, err = urls.parse("https://alice@example.org:8443/a%2Fb?q=a%20b#top")
@@ -96,7 +96,7 @@ Absent components are `nil`. Parsing always supplies `path_absolute` and `segmen
 | `scheme` | Valid RFC scheme, lowercased. Absent on relative references. |
 | `username`, `password` | Split userinfo at the first colon and percent-decode. A username colon encodes as `%3A`. Password colons stay literal. A lone password emits `:password@`. Both require a host. |
 | `host` | Preserves case. A decoded registered name, IPv4 address, or bracketed IPv6 or IPvFuture literal. An empty authority gives `""`. Serialization validates bracketed literals and encodes other hosts as registered names. |
-| `port` | Integer 0–65535 requiring a host. An empty port parses as absent. |
+| `port` | Integer 0-65535 requiring a host. An empty port parses as absent. |
 | `path_absolute` | Whether the encoded path starts with `/`. When building parts, defaults to true only with a host and nonempty segments, which also require true. |
 | `segments` | Array of decoded path strings. Embedded slashes encode as `%2F`. |
 | `params` | Ordered array of `{ key = string, value = string? }` when `?` appears. |
