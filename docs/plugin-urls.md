@@ -44,7 +44,16 @@ Tracking keys match after unreserved decoding, ignoring ASCII case. They include
 | `public_only` | `false` | Require `is_public_web` before transforming each entry. |
 | `drop_invalid` | `false` | Skip invalid or rejected entries. Otherwise the first error includes its 1-based index. |
 
-To keep the first original spelling, use a separate comparison key. This example accepts absolute URLs with a nonempty host.
+To keep the first original spelling, use a separate comparison key. This example accepts absolute URLs with a nonempty host. Declare the list in frontmatter.
+
+```yaml
+uses: [urls]
+args:
+  type: object
+  properties:
+    links: { type: array, items: { type: string } }
+  required: [links]
+```
 
 ```lua
 local seen, originals = {}, json.array()
