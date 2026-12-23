@@ -28,6 +28,7 @@ Wrong argument types raise a Lua error. Invalid URL syntax or policy failure in 
 - `username` (`string`, optional): percent-decoded userinfo before the first `:`.
 - `password` (`string`, optional): percent-decoded userinfo after the first `:`.
 - `host` (`string`, optional): percent-decoded reg-name, IPv4, or bracketed IPv6/IPvFuture literal (e.g. `"[::1]"`).
+- `host_is_reg_name` (optional boolean) keeps a leading escaped bracket in a registered name distinct from the start of an IP literal.
 - `port` (`integer`, optional): `0..=65535`.
 - `path_absolute` (`boolean`): `true` when the encoded path starts with `/`.
 - `segments` (list of `string`): percent-decoded path segments after stripping any leading `./` or `/./` syntax shield.

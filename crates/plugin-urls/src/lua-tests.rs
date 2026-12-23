@@ -645,6 +645,23 @@ impl Drop for Harness {
 }
 
 #[test]
+fn escaped_brackets_in_registered_names_stay_escaped_through_lua() {
+    let h = Harness::open();
+    for input in [
+        "https://%5Btest.example/",
+        "https://%5B%3A%3A1%5D:8443/",
+        "//%5Bv1.example%5D/",
+        "https://[::1]:8443/",
+        "//[v1.example]/",
+    ] {
+        let res = h.call("parse", &[Harness::str_val(input)]).unwrap();
+        assert_eq!(res.len(), 1, "{input}");
+        let serialized = h.call("serialize", &res).unwrap();
+        assert_eq!(Harness::read_str_val(serialized[0]), input);
+    }
+}
+
+#[test]
 fn parse_and_serialize_round_trip_through_lua_tables() {
     let h = Harness::open();
     let input = "https://alice%3A1:p:ss@example.com:8443/a/b%2Fc?k+1=v%2B1&flag#sec%201";

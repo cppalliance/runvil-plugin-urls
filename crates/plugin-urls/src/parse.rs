@@ -20,6 +20,11 @@ pub(crate) fn parse_url(input: &str) -> Result<UrlParts, UrlError> {
 
     let scheme = uri.scheme().map(|s| s.as_str().to_ascii_lowercase());
     let (username, password, host, port) = parse_authority(&uri)?;
+    // Both a registered name and a literal can decode to "[::1]".
+    let host_is_reg_name = host.as_deref().is_some_and(|name| name.starts_with('['))
+        && uri
+            .authority()
+            .is_some_and(|auth| !auth.host().starts_with('['));
     let (path_absolute, segments) = parse_path(uri.path().as_str())?;
     let params = uri.query().map(|q| parse_params(q.as_str())).transpose()?;
     let fragment = uri
@@ -32,6 +37,7 @@ pub(crate) fn parse_url(input: &str) -> Result<UrlParts, UrlError> {
         username,
         password,
         host,
+        host_is_reg_name,
         port,
         path_absolute,
         segments,
@@ -163,6 +169,7 @@ mod tests {
                 username: Some("alice a".to_owned()),
                 password: Some("p:ss".to_owned()),
                 host: Some("ExAmPlE.com".to_owned()),
+                host_is_reg_name: false,
                 port: Some(8443),
                 path_absolute: true,
                 segments: vec!["a".to_owned(), "b/c".to_owned()],

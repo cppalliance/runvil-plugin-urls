@@ -122,7 +122,7 @@ fn build_authority(parts: &UrlParts) -> Result<Option<String>, UrlError> {
         out.push('@');
     }
 
-    if host.starts_with('[') {
+    if host.starts_with('[') && !parts.host_is_reg_name {
         let probe = format!("//{host}");
         let parsed = UriRef::parse(probe.as_str())
             .map_err(|err| UrlError::new(format!("invalid IP literal host {host:?}: {err}")))?;

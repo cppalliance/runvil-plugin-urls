@@ -38,12 +38,10 @@ Tracking keys match after unreserved decoding, ignoring ASCII case. They include
 
 `urls.dedup` returns **transformed strings**. Pass a contiguous 1-based array and optional boolean fields.
 
-Copy lists from `args` or `var` first. A direct call can report a nil element even for valid strings.
+Pass lists from `args` or `var` directly.
 
 ```lua
-local links = {}
-for i, url in ipairs(args.links) do links[i] = url end
-return json.encode(urls.dedup(links))
+return json.encode(urls.dedup(args.links))
 ```
 
 | Option | Default | Effect |
@@ -102,9 +100,7 @@ parts.username, parts.password, parts.port, parts.fragment = nil, nil, nil, nil
 return urls.serialize(parts)  -- https://example.org/a%2Fb?q=a+b
 ```
 
-Serialization rebuilds encoded text from decoded values. Preserve the original string when spelling matters, especially for signed queries. Escapes use uppercase hex. A registered name that decodes to a leading `[` (such as `%5Btest`) is interpreted as an IP literal on serialization and can raise.
-
-If you save parsed parts in `var`, restore ordinary Lua tables with `urls.serialize(json.decode(json.encode(var.parts)))`. Passing `var.parts` directly can fail on nonempty `segments` or `params`.
+Serialization rebuilds encoded text from decoded values. You can save parts in `var` and call `urls.serialize(var.parts)` later. Escapes use uppercase hex. Preserve the original string when spelling matters, especially for signed queries.
 
 ### Fields
 
@@ -115,6 +111,7 @@ Absent components are `nil`. Parsing always supplies `path_absolute` and `segmen
 | `scheme` | Valid RFC scheme, lowercased. Absent on relative references. |
 | `username`, `password` | Split userinfo at the first colon and percent-decode. A username colon encodes as `%3A`. Password colons stay literal. A lone password emits `:password@`. Both require a host. |
 | `host` | Preserves case. A decoded registered name, IPv4 address, or bracketed IPv6 or IPvFuture literal. An empty authority gives `""`. Serialization validates bracketed literals and encodes other hosts as registered names. |
+| `host_is_reg_name` | Set to true when a registered name starts with an escaped bracket (`%5B`). This keeps the bracket escaped. Clear the flag if replacing that name with an IP literal. |
 | `port` | Integer 0-65535 requiring a host. An empty port parses as absent. |
 | `path_absolute` | Whether the encoded path starts with `/`. When building parts, defaults to true only with a host and nonempty segments, which also require true. |
 | `segments` | Array of decoded path strings. Embedded slashes encode as `%2F`. |

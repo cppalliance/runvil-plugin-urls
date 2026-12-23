@@ -27,6 +27,8 @@ pub(crate) struct UrlParts {
     pub(crate) password: Option<String>,
     /// Percent-decoded reg-name, IPv4, or bracketed IPv6/IPvFuture literal.
     pub(crate) host: Option<String>,
+    /// Encode a leading bracket as part of a registered name.
+    pub(crate) host_is_reg_name: bool,
     /// TCP/UDP port number (`0..=65535`).
     pub(crate) port: Option<u16>,
     /// `true` when the encoded path starts with `/`.

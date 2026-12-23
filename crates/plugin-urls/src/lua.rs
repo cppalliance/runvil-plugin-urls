@@ -174,7 +174,7 @@ fn lua_resolve<'a>(
 
 /// Converts [`UrlParts`] into a plain Lua data table.
 fn parts_to_lua<'a>(lua: &LuaPrelude<'a>, parts: &UrlParts) -> Result<LuaValue<'a>, LuaError> {
-    let tbl = lua.new_table(0, 9, false)?;
+    let tbl = lua.new_table(0, 10, false)?;
     if let Some(scheme) = &parts.scheme {
         lua.set_field(tbl, "scheme", lua.new_string(scheme)?)?;
     }
@@ -186,6 +186,9 @@ fn parts_to_lua<'a>(lua: &LuaPrelude<'a>, parts: &UrlParts) -> Result<LuaValue<'
     }
     if let Some(host) = &parts.host {
         lua.set_field(tbl, "host", lua.new_string(host)?)?;
+        if parts.host_is_reg_name {
+            lua.set_field(tbl, "host_is_reg_name", LuaValue::boolean(true))?;
+        }
     }
     if let Some(port) = parts.port {
         lua.set_field(tbl, "port", LuaValue::integer(i64::from(port)))?;
@@ -244,6 +247,7 @@ fn lua_to_parts<'a>(lua: &LuaPrelude<'a>, tbl: LuaValue<'a>) -> Result<UrlParts,
             "username" => parts.username = Some(expect_string(lua, value, "username")?),
             "password" => parts.password = Some(expect_string(lua, value, "password")?),
             "host" => parts.host = Some(expect_string(lua, value, "host")?),
+            "host_is_reg_name" => parts.host_is_reg_name = expect_bool(value, "host_is_reg_name")?,
             "port" => parts.port = Some(expect_port(value)?),
             "path_absolute" => path_absolute = Some(expect_bool(value, "path_absolute")?),
             "segments" => parts.segments = read_segments(lua, value)?,
