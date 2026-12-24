@@ -84,6 +84,7 @@ runvil_plugin_sdk::export_plugin!(Urls);
 
 #[cfg(test)]
 mod tests {
+    use runvil_plugin_sdk::Plugin;
     use runvil_plugin_sdk::sys::RV_OK;
     use runvil_plugin_sdk::testing;
 
@@ -110,7 +111,8 @@ mod tests {
     }
 
     #[test]
-    fn pack_offers_no_tools() {
+    fn help_and_execution_offer_no_tools() {
+        assert_eq!(Urls.tools("runvil/urls"), []);
         let loaded = testing::load::<Urls>().unwrap();
         let pack = loaded.new_pack("runvil/urls").unwrap();
         assert_eq!(pack.tools(), []);

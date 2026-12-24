@@ -41,7 +41,7 @@ Wrong argument types raise a Lua error. Invalid URL syntax or policy failure in 
 cargo build -p plugin-urls --release
 ```
 
-This writes `plugin_urls.dll` (Windows), `libplugin_urls.so` (Linux), or `libplugin_urls.dylib` (macOS) to `target/release`. That one file goes in the Host's Plugin directory. The Plugin speaks contract 0.11, matching the `runvil-plugin-sdk` pin in `Cargo.toml`.
+This writes `plugin_urls.dll` (Windows), `libplugin_urls.so` (Linux), or `libplugin_urls.dylib` (macOS) to `target/release`. That one file goes in the Host's Plugin directory. The Plugin speaks contract 0.12, matching the `runvil-plugin-sdk` pin in `Cargo.toml`.
 
 A Host can also link the crate in with `default-features = false` (turning the `dll` feature off so `runvil_plugin` is not exported) and pass `runvil_plugin_sdk::entry::<plugin_urls::Urls>` to the Harness.
 

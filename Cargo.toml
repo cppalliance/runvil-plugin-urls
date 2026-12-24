@@ -8,9 +8,9 @@ license = "BSL-1.0"
 repository = "https://github.com/cppalliance/runvil-plugin-urls"
 
 [workspace.dependencies]
-# The Plugin SDK at contract 0.11, pinned to a commit. A Host loads this
+# The Plugin SDK at contract 0.12, pinned to a commit. A Host loads this
 # Plugin only when its Harness speaks the same contract version.
-runvil-plugin-sdk = { version = "0.11.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "651222ab5983b478bdcd775b36d76eeaee90de2b" }
+runvil-plugin-sdk = { version = "0.12.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "3b4e2085b86d1192bbffc06e5e51fefa8f5cc83a" }
 # RFC 3986 URI / relative-reference parser, percent-encoding, normalizer, and resolver.
 fluent-uri = "0.4"
 
