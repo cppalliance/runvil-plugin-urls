@@ -1,4 +1,4 @@
-//! End-to-end tests of `UrlsPack::open` and all eight `urls.*` functions
+//! End-to-end tests of `UrlsPack::open` and all nine `urls.*` functions
 //! through an in-memory `RvLua` fake.
 
 #![expect(
@@ -1132,4 +1132,272 @@ fn dedup_public_only_option_filters_mixed_list_and_validates_option_type() {
         msg,
         "urls.dedup: expected boolean for opts.public_only, got string"
     );
+}
+
+#[test]
+fn extract_basic_mixed_schemes_returns_marked_sequence_and_removes_urls() {
+    let h = Harness::open();
+    let text = "See http://example.com/a and https://example.org/b for details.";
+    let res = h.call("extract", &[Harness::str_val(text)]).unwrap();
+    assert_eq!(res.len(), 2);
+    assert_eq!(
+        Harness::read_str_list(res[0]),
+        vec!["http://example.com/a", "https://example.org/b"]
+    );
+    assert_eq!(Harness::read_str_val(res[1]), "See  and  for details.");
+
+    // Explicit `nil` opts matches omitted opts.
+    let res_nil = h
+        .call("extract", &[Harness::str_val(text), val(RV_NIL, 0)])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_list(res_nil[0]),
+        Harness::read_str_list(res[0])
+    );
+    assert_eq!(
+        Harness::read_str_val(res_nil[1]),
+        Harness::read_str_val(res[1])
+    );
+}
+
+#[test]
+fn extract_balanced_parens_wikipedia_and_trailing_punctuation() {
+    let h = Harness::open();
+    let wiki = "[Mercury](https://en.wikipedia.org/wiki/Mercury_(company)), \
+                [Bloomberg](https://en.wikipedia.org/wiki/Bloomberg_L.P.), \
+                and <https://en.wikipedia.org/wiki/Bloomberg_(disambiguation)> \"Title\"";
+    let res = h.call("extract", &[Harness::str_val(wiki)]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(res[0]),
+        vec![
+            "https://en.wikipedia.org/wiki/Mercury_(company)",
+            "https://en.wikipedia.org/wiki/Bloomberg_L.P.",
+            "https://en.wikipedia.org/wiki/Bloomberg_(disambiguation)",
+        ]
+    );
+    assert_eq!(
+        Harness::read_str_val(res[1]),
+        "[Mercury](), [Bloomberg](), and <> \"Title\""
+    );
+
+    let prose = "See https://example.com/a, https://example.com/b., and (https://example.com/c)!";
+    let res_prose = h.call("extract", &[Harness::str_val(prose)]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(res_prose[0]),
+        vec![
+            "https://example.com/a",
+            "https://example.com/b",
+            "https://example.com/c",
+        ]
+    );
+    assert_eq!(Harness::read_str_val(res_prose[1]), "See , ., and ()!");
+}
+
+#[test]
+fn extract_canonicalization_dedup_and_placeholders() {
+    let h = Harness::open();
+    let text = "First https://Example.COM:443/a?utm_source=x#top then https://example.com/a";
+
+    let dedup_opts = Harness::opts_table(&[("placeholder", Harness::str_val("{n}:{host}"))]);
+    let deduped = h
+        .call("extract", &[Harness::str_val(text), dedup_opts])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_list(deduped[0]),
+        vec!["https://example.com/a"]
+    );
+    assert_eq!(
+        Harness::read_str_val(deduped[1]),
+        "First 1:example.com then 1:example.com"
+    );
+
+    let no_dedup_opts = Harness::opts_table(&[
+        ("dedup", val(RV_BOOLEAN, 0)),
+        ("placeholder", Harness::str_val("{n}:{host}")),
+    ]);
+    let repeated = h
+        .call("extract", &[Harness::str_val(text), no_dedup_opts])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_list(repeated[0]),
+        vec!["https://example.com/a", "https://example.com/a"]
+    );
+    assert_eq!(
+        Harness::read_str_val(repeated[1]),
+        "First 1:example.com then 2:example.com"
+    );
+
+    let lossless_opts = Harness::opts_table(&[("canonicalize", val(RV_BOOLEAN, 0))]);
+    let lossless = h
+        .call("extract", &[Harness::str_val(text), lossless_opts])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_list(lossless[0]),
+        vec![
+            "https://example.com:443/a?utm_source=x#top",
+            "https://example.com/a",
+        ]
+    );
+
+    let md = "[SEC](https://www.sec.gov/x)";
+    let md_opts = Harness::opts_table(&[("placeholder", Harness::str_val("url:{n}:{host}"))]);
+    let md_res = h.call("extract", &[Harness::str_val(md), md_opts]).unwrap();
+    assert_eq!(
+        Harness::read_str_list(md_res[0]),
+        vec!["https://www.sec.gov/x"]
+    );
+    assert_eq!(Harness::read_str_val(md_res[1]), "[SEC](url:1:www.sec.gov)");
+
+    let literal_braces =
+        Harness::opts_table(&[("placeholder", Harness::str_val("{x}{n}{{host}}"))]);
+    let brace_res = h
+        .call("extract", &[Harness::str_val(md), literal_braces])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_val(brace_res[1]),
+        "[SEC]({x}1{www.sec.gov})"
+    );
+}
+
+#[test]
+fn extract_strip_markdown_links_and_public_only_scrubbing() {
+    let h = Harness::open();
+    let strip_opts = Harness::opts_table(&[("strip_markdown_links", val(RV_BOOLEAN, 1))]);
+    let md = "Read [Bloomberg](https://bloomberg.com), [](https://puck.news/), \
+              [[1]](https://example.com), [Wiki](<https://en.wikipedia.org/wiki/Bloomberg_L.P.> \"Title\"), \
+              and https://bare.example/path.";
+    let res = h
+        .call("extract", &[Harness::str_val(md), strip_opts])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_list(res[0]),
+        vec![
+            "https://bloomberg.com/",
+            "https://puck.news/",
+            "https://example.com/",
+            "https://en.wikipedia.org/wiki/Bloomberg_L.P.",
+            "https://bare.example/path",
+        ]
+    );
+    assert_eq!(
+        Harness::read_str_val(res[1]),
+        "Read Bloomberg, , [1], Wiki, and ."
+    );
+
+    // Conflicting strip_markdown_links + non-empty placeholder raises lua_runtime.
+    let conflict = Harness::opts_table(&[
+        ("strip_markdown_links", val(RV_BOOLEAN, 1)),
+        ("placeholder", Harness::str_val("url:{n}")),
+    ]);
+    let (st, msg) = h
+        .call("extract", &[Harness::str_val("x"), conflict])
+        .unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(
+        msg,
+        "urls.extract: strip_markdown_links cannot be combined with a non-empty placeholder"
+    );
+
+    // public_only SSRF scrubbing strips non-public URLs from both found and rewritten.
+    let mixed = "ok https://www.sec.gov/a meta http://169.254.169.254/latest/meta-data/ local https://intranet.local/x";
+    let pub_opts = Harness::opts_table(&[("public_only", val(RV_BOOLEAN, 1))]);
+    let scrubbed = h
+        .call("extract", &[Harness::str_val(mixed), pub_opts])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_list(scrubbed[0]),
+        vec!["https://www.sec.gov/a"]
+    );
+    assert_eq!(Harness::read_str_val(scrubbed[1]), "ok  meta  local ");
+
+    // With strip_markdown_links + public_only, blocked link collapses to anchor.
+    let mixed_md = "[SEC](https://www.sec.gov/a) [Meta](http://169.254.169.254/latest/meta-data/)";
+    let pub_strip_opts = Harness::opts_table(&[
+        ("public_only", val(RV_BOOLEAN, 1)),
+        ("strip_markdown_links", val(RV_BOOLEAN, 1)),
+    ]);
+    let scrubbed_md = h
+        .call("extract", &[Harness::str_val(mixed_md), pub_strip_opts])
+        .unwrap();
+    assert_eq!(
+        Harness::read_str_list(scrubbed_md[0]),
+        vec!["https://www.sec.gov/a"]
+    );
+    assert_eq!(Harness::read_str_val(scrubbed_md[1]), "SEC Meta");
+}
+
+#[test]
+fn extract_ignores_false_positives_and_rejects_bad_lua_arguments() {
+    let h = Harness::open();
+    let text = "std::vector 12:30 mailto:a@b.com ftp://files.example.com/x foohttps://example.com http://[::1";
+    let res = h.call("extract", &[Harness::str_val(text)]).unwrap();
+    assert_eq!(Harness::read_str_list(res[0]), Vec::<String>::new());
+    assert_eq!(Harness::read_str_val(res[1]), text);
+
+    // Non-string text.
+    let (st, msg) = h.call("extract", &[val(RV_INTEGER, 1)]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(msg, "urls.extract: expected string for text, got integer");
+
+    // Non-table opts (including boolean).
+    for bad_opts in [val(RV_INTEGER, 1), val(RV_BOOLEAN, 0)] {
+        let (st, msg) = h
+            .call("extract", &[Harness::str_val("x"), bad_opts])
+            .unwrap_err();
+        assert_eq!(st, RV_ERR_LUA);
+        assert!(msg.starts_with("urls.extract: expected table for opts, got "));
+    }
+
+    // Non-string opts key.
+    let int_key = Harness::str_list(&["x"]);
+    let (st, msg) = h
+        .call("extract", &[Harness::str_val("x"), int_key])
+        .unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert_eq!(msg, "urls.extract: opts keys must be strings, got integer");
+
+    // Unknown opts key.
+    let unknown = Harness::opts_table(&[("bogus", val(RV_BOOLEAN, 1))]);
+    let (st, msg) = h
+        .call("extract", &[Harness::str_val("x"), unknown])
+        .unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.starts_with("urls.extract: unknown option "));
+
+    // Wrong option value types.
+    let bad_bools: &[(&str, RvValue)] = &[
+        ("canonicalize", val(RV_INTEGER, 1)),
+        ("dedup", Harness::str_val("yes")),
+        ("public_only", val(RV_INTEGER, 0)),
+        ("strip_markdown_links", val(RV_INTEGER, 1)),
+        ("placeholder", val(RV_BOOLEAN, 1)),
+    ];
+    for &(key, value) in bad_bools {
+        let tbl = Harness::opts_table(&[(key, value)]);
+        let (st, msg) = h
+            .call("extract", &[Harness::str_val("x"), tbl])
+            .unwrap_err();
+        assert_eq!(st, RV_ERR_LUA, "for {key}");
+        assert!(
+            msg.starts_with("urls.extract: expected "),
+            "unexpected message for {key}: {msg:?}"
+        );
+    }
+
+    // Non-UTF-8 text, placeholder, and opts key.
+    let bad_utf8 = with_vm(|vm| {
+        let id = vm.strings.len() as u64;
+        vm.strings.push(vec![0xFF, 0xFE]);
+        val(RV_STRING, id)
+    });
+    let (st, msg) = h.call("extract", &[bad_utf8]).unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.starts_with("urls.extract: "), "got {msg:?}");
+
+    let bad_ph = Harness::opts_table(&[("placeholder", bad_utf8)]);
+    let (st, msg) = h
+        .call("extract", &[Harness::str_val("x"), bad_ph])
+        .unwrap_err();
+    assert_eq!(st, RV_ERR_LUA);
+    assert!(msg.starts_with("urls.extract: "), "got {msg:?}");
 }

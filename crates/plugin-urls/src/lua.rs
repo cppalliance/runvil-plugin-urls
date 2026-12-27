@@ -1,13 +1,13 @@
 //! Native Lua prelude bindings installing the `urls` table (`parse`,
 //! `serialize`, `validate`, `is_public_web`, `normalize`, `canonical`,
-//! `dedup`, `resolve`) via [`LuaPrelude`].
+//! `dedup`, `resolve`, `extract`) via [`LuaPrelude`].
 
 use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue};
 
 use crate::model::{QueryParam, UrlParts};
 use crate::ops::{
-    DedupOpts, canonicalize_url, dedup_urls, is_public_web_url, normalize_url, resolve_url,
-    validate_url,
+    DedupOpts, ExtractOpts, canonicalize_url, dedup_urls, extract_urls, is_public_web_url,
+    normalize_url, resolve_url, validate_url,
 };
 use crate::parse::parse_url;
 use crate::serialize::serialize_url;
@@ -21,7 +21,7 @@ mod tests;
 /// # Errors
 /// Returns [`LuaError`] if creating the table or any of its functions fails.
 pub(crate) fn install<'a>(lua: &LuaPrelude<'a>, env: LuaValue<'a>) -> Result<(), LuaError> {
-    let table = lua.new_table(0, 8, false)?;
+    let table = lua.new_table(0, 9, false)?;
     lua.set_field(table, "parse", lua.new_function("urls.parse", lua_parse)?)?;
     lua.set_field(
         table,
@@ -53,6 +53,11 @@ pub(crate) fn install<'a>(lua: &LuaPrelude<'a>, env: LuaValue<'a>) -> Result<(),
         table,
         "resolve",
         lua.new_function("urls.resolve", lua_resolve)?,
+    )?;
+    lua.set_field(
+        table,
+        "extract",
+        lua.new_function("urls.extract", lua_extract)?,
     )?;
     lua.set_field(env, "urls", table)
 }
@@ -170,6 +175,26 @@ fn lua_resolve<'a>(
         Ok(out) => Ok(vec![lua.new_string(out)?]),
         Err(err) => Ok(vec![LuaValue::nil(), lua.new_string(err.message())?]),
     }
+}
+
+/// `urls.extract(text [, opts])` -> `string[], string`.
+fn lua_extract<'a>(
+    lua: &LuaPrelude<'a>,
+    args: &[LuaValue<'a>],
+) -> Result<Vec<LuaValue<'a>>, LuaError> {
+    let input = require_utf8_string_arg(lua, args, 0, "urls.extract", "text")?;
+    let opts = read_extract_opts(lua, args)?;
+    let result = extract_urls(&input, &opts);
+
+    let out_hint = u32::try_from(result.found.len()).unwrap_or(u32::MAX);
+    let found = lua.new_table(out_hint, 0, true)?;
+    for (idx, url) in result.found.into_iter().enumerate() {
+        let lua_idx =
+            i64::try_from(idx + 1).map_err(|_| LuaError::new("urls.extract: too many URLs"))?;
+        lua.set(found, LuaValue::integer(lua_idx), lua.new_string(url)?)?;
+    }
+    let rewritten = lua.new_string(result.rewritten)?;
+    Ok(vec![found, rewritten])
 }
 
 /// Converts [`UrlParts`] into a plain Lua data table.
@@ -439,6 +464,77 @@ fn read_param_entry<'a>(lua: &LuaPrelude<'a>, entry: LuaValue<'a>) -> Result<Que
     Ok(QueryParam { key, value })
 }
 
+/// Reads optional `opts` (arg 1) for `urls.extract(text [, opts])`.
+fn read_extract_opts<'a>(
+    lua: &LuaPrelude<'a>,
+    args: &[LuaValue<'a>],
+) -> Result<ExtractOpts, LuaError> {
+    let mut opts = ExtractOpts::default();
+    let Some(&val) = args.get(1) else {
+        return Ok(opts);
+    };
+    match val.kind() {
+        LuaKind::Nil => Ok(opts),
+        LuaKind::Table => {
+            let iter = lua.iter_begin(val)?;
+            while let Some((key, field_val)) = lua.iter_next(iter)? {
+                if key.kind() != LuaKind::String {
+                    return Err(LuaError::new(format!(
+                        "urls.extract: opts keys must be strings, got {}",
+                        key.kind().type_name()
+                    )));
+                }
+                let name = lua
+                    .string_str(key)
+                    .map_err(|err| LuaError::new(format!("urls.extract: {err}")))?;
+                match name.as_str() {
+                    "canonicalize" => {
+                        opts.canonicalize =
+                            expect_bool_for(field_val, "urls.extract", "opts.canonicalize")?;
+                    }
+                    "dedup" => {
+                        opts.dedup = expect_bool_for(field_val, "urls.extract", "opts.dedup")?;
+                    }
+                    "public_only" => {
+                        opts.public_only =
+                            expect_bool_for(field_val, "urls.extract", "opts.public_only")?;
+                    }
+                    "placeholder" => {
+                        opts.placeholder = expect_utf8_string_for(
+                            lua,
+                            field_val,
+                            "urls.extract",
+                            "opts.placeholder",
+                        )?;
+                    }
+                    "strip_markdown_links" => {
+                        opts.strip_markdown_links = expect_bool_for(
+                            field_val,
+                            "urls.extract",
+                            "opts.strip_markdown_links",
+                        )?;
+                    }
+                    other => {
+                        return Err(LuaError::new(format!(
+                            "urls.extract: unknown option {other:?}"
+                        )));
+                    }
+                }
+            }
+            if opts.strip_markdown_links && !opts.placeholder.is_empty() {
+                return Err(LuaError::new(
+                    "urls.extract: strip_markdown_links cannot be combined with a non-empty placeholder",
+                ));
+            }
+            Ok(opts)
+        }
+        kind => Err(LuaError::new(format!(
+            "urls.extract: expected table for opts, got {}",
+            kind.type_name()
+        ))),
+    }
+}
+
 /// Requires argument `index` to be a UTF-8 string.
 fn require_string<'a>(
     lua: &LuaPrelude<'a>,
@@ -455,6 +551,18 @@ fn require_string<'a>(
         )));
     }
     lua.string_str(val)
+}
+
+/// Requires argument `index` to be a UTF-8 string, prefixing decode errors with `who`.
+fn require_utf8_string_arg<'a>(
+    lua: &LuaPrelude<'a>,
+    args: &[LuaValue<'a>],
+    index: usize,
+    who: &str,
+    param: &str,
+) -> Result<String, LuaError> {
+    let val = args.get(index).copied().unwrap_or_else(LuaValue::nil);
+    expect_utf8_string_for(lua, val, who, param)
 }
 
 /// Requires argument `index` to be a table.
@@ -497,6 +605,24 @@ fn expect_string_for<'a>(
         )));
     }
     lua.string_str(value)
+}
+
+/// Requires `value` to be a UTF-8 string, prefixing both type and UTF-8 decode
+/// errors with `who`.
+fn expect_utf8_string_for<'a>(
+    lua: &LuaPrelude<'a>,
+    value: LuaValue<'a>,
+    who: &str,
+    field: &str,
+) -> Result<String, LuaError> {
+    if value.kind() != LuaKind::String {
+        return Err(LuaError::new(format!(
+            "{who}: expected string for {field}, got {}",
+            value.kind().type_name()
+        )));
+    }
+    lua.string_str(value)
+        .map_err(|err| LuaError::new(format!("{who}: {err}")))
 }
 
 /// Requires `value` to be a boolean for `urls.serialize`.

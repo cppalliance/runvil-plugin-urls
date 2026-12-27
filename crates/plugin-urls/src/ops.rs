@@ -1,8 +1,9 @@
 //! RFC 3986 validation, public-web checks, syntax-based normalization,
-//! canonicalization, deduplication, and relative-reference resolution backed
-//! by `fluent-uri`.
+//! canonicalization, deduplication, relative-reference resolution, and prose
+//! URL extraction backed by `fluent-uri`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 use fluent_uri::component::{Host, Scheme};
@@ -10,6 +11,7 @@ use fluent_uri::normalize::Normalizer;
 use fluent_uri::{Uri, UriRef};
 
 use crate::model::UrlError;
+use crate::parse::parse_url;
 
 /// Maximum character count admitted by [`is_public_web_url`].
 const MAX_PUBLIC_URL_CHARS: usize = 2048;
@@ -278,6 +280,430 @@ pub(crate) fn dedup_urls<S: AsRef<str>>(
     Ok(out)
 }
 
+/// Options controlling [`extract_urls`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the four boolean options in the urls.extract Lua opts table"
+)]
+pub(crate) struct ExtractOpts {
+    /// Canonicalize each URL via [`canonicalize_url`] (`true`) instead of
+    /// applying lossless [`normalize_url`] (`false`).
+    pub(crate) canonicalize: bool,
+    /// Deduplicate identical post-transform URLs in `found` and reuse their
+    /// `{n}` index (`true`), or append every occurrence (`false`).
+    pub(crate) dedup: bool,
+    /// Require admitted URLs to pass [`is_public_web_url`]. Rejected non-public
+    /// URLs are omitted from `found` and stripped from `rewritten` (or their
+    /// enclosing Markdown link collapses to its anchor when
+    /// `strip_markdown_links` is `true`).
+    pub(crate) public_only: bool,
+    /// Replacement template written into `rewritten` for each admitted URL
+    /// span. Supports `{n}` (1-based index in `found`) and `{host}` (lowercased
+    /// ASCII host of the transformed URL); literal `{` and `}` outside those
+    /// tokens pass through untouched.
+    pub(crate) placeholder: String,
+    /// Collapse inline Markdown links `[anchor](url)` with `http://` or
+    /// `https://` destinations to `anchor` and remove bare URLs.
+    pub(crate) strip_markdown_links: bool,
+}
+
+impl Default for ExtractOpts {
+    fn default() -> Self {
+        Self {
+            canonicalize: true,
+            dedup: true,
+            public_only: false,
+            placeholder: String::new(),
+            strip_markdown_links: false,
+        }
+    }
+}
+
+/// Extracted URLs and rewritten text returned by [`extract_urls`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExtractResult {
+    /// Admitted URLs in first-seen order (`found[n - 1]` matches `{n}`).
+    pub(crate) found: Vec<String>,
+    /// Input text with matched URL spans rewritten according to [`ExtractOpts`].
+    pub(crate) rewritten: String,
+}
+
+/// Parsed inline Markdown link `[anchor](dest)` with an `http://` or
+/// `https://` destination.
+struct MarkdownLink<'a> {
+    anchor: &'a str,
+    dest: &'a str,
+    end: usize,
+}
+
+/// Scans prose and Markdown text for `http://` and `https://` URLs, returning
+/// admitted URLs in first-seen order and the rewritten text.
+///
+/// Malformed URLs embedded in prose are ignored and copied verbatim into
+/// `rewritten`. When `opts.public_only` is `true`, syntactically valid
+/// non-public URLs are omitted from `found` and stripped from `rewritten` (or
+/// their enclosing Markdown link collapses to its anchor when
+/// `opts.strip_markdown_links` is `true`).
+#[must_use]
+pub(crate) fn extract_urls(input: &str, opts: &ExtractOpts) -> ExtractResult {
+    let bytes = input.as_bytes();
+    let transform = if opts.canonicalize {
+        canonicalize_url
+    } else {
+        normalize_url
+    };
+
+    let mut found = Vec::new();
+    let mut seen = HashMap::new();
+    let mut rewritten = String::with_capacity(input.len());
+    let mut copy_from = 0_usize;
+    let mut pos = 0_usize;
+
+    while pos < bytes.len() {
+        if opts.strip_markdown_links
+            && bytes[pos] == b'['
+            && let Some(link) = parse_markdown_link(input, pos)
+        {
+            let blocked = opts.public_only && check_public_web_url(link.dest).is_err();
+            if !blocked && let Ok(url) = transform(link.dest) {
+                let _ = record_url(url, opts.dedup, &mut found, &mut seen);
+            }
+            rewritten.push_str(&input[copy_from..pos]);
+            rewritten.push_str(link.anchor);
+            copy_from = link.end;
+            pos = link.end;
+            continue;
+        }
+
+        if matches!(bytes[pos], b'h' | b'H')
+            && is_safe_left_boundary(bytes, pos)
+            && let Some(scheme_len) = match_scheme_prefix(&bytes[pos..])
+        {
+            let end = scan_candidate_url(bytes, pos);
+            let candidate = &input[pos..end];
+            if parse_url(candidate).is_err() {
+                pos += scheme_len;
+                continue;
+            }
+            let transformed = if opts.public_only && check_public_web_url(candidate).is_err() {
+                None
+            } else {
+                let Ok(url) = transform(candidate) else {
+                    pos += scheme_len;
+                    continue;
+                };
+                Some(url)
+            };
+
+            rewritten.push_str(&input[copy_from..pos]);
+            if let Some(url) = transformed {
+                if !opts.strip_markdown_links && !opts.placeholder.is_empty() {
+                    let host = extract_host(&url);
+                    let index = record_url(url, opts.dedup, &mut found, &mut seen);
+                    render_placeholder(&mut rewritten, &opts.placeholder, index, &host);
+                } else {
+                    let _ = record_url(url, opts.dedup, &mut found, &mut seen);
+                }
+            }
+            copy_from = end;
+            pos = end;
+            continue;
+        }
+
+        pos += 1;
+    }
+
+    rewritten.push_str(&input[copy_from..]);
+    ExtractResult { found, rewritten }
+}
+
+/// Returns `true` when `b` is an ASCII control byte (`<= 0x1F` or `0x7F`).
+fn is_control_byte(b: u8) -> bool {
+    b <= 0x1F || b == 0x7F
+}
+
+/// Returns `true` when `b` always terminates a bare URL scan.
+fn is_hard_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'\\' | b'^'
+    )
+}
+
+/// Returns `true` when `pos` sits at start-of-string, after ASCII whitespace,
+/// or after an allowed left delimiter.
+fn is_safe_left_boundary(bytes: &[u8], pos: usize) -> bool {
+    let Some(&prev) = pos.checked_sub(1).and_then(|idx| bytes.get(idx)) else {
+        return true;
+    };
+    prev.is_ascii_whitespace()
+        || matches!(
+            prev,
+            b'(' | b'[' | b'<' | b'{' | b'"' | b'\'' | b'`' | b',' | b';' | b':' | b'='
+        )
+}
+
+/// Returns the byte length of an ASCII case-insensitive `http://` or `https://`
+/// prefix at the start of `bytes`, if present.
+fn match_scheme_prefix(bytes: &[u8]) -> Option<usize> {
+    if bytes
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(8)
+    } else if bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+/// Returns the byte index of the closing `>` for an angle-bracketed URL
+/// destination starting at `start`, or `None` if whitespace, a control byte,
+/// `<`, or EOF appears before `>`.
+fn scan_angle_destination(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'>' {
+            return (i > start).then_some(i);
+        }
+        if b == b'<' || b.is_ascii_whitespace() || is_control_byte(b) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scans a bare URL starting at `start` until whitespace, a control byte, a
+/// hard delimiter, or an unmatched closing `)` or `]`.
+fn scan_bare_url(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let mut paren_depth = 0_usize;
+    let mut bracket_depth = 0_usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || is_control_byte(b) || is_hard_delimiter(b) {
+            break;
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Trims trailing sentence punctuation from a bare prose URL when it is
+/// followed by ASCII whitespace or end-of-string.
+fn trim_trailing_prose_punct(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    if !bytes.get(end).is_none_or(u8::is_ascii_whitespace) {
+        return end;
+    }
+    while end > start
+        && matches!(
+            bytes[end - 1],
+            b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'"'
+        )
+    {
+        end -= 1;
+    }
+    end
+}
+
+/// Scans the candidate URL span starting at `start`, honoring `<...>`
+/// destinations without trimming trailing punctuation inside delimiters.
+fn scan_candidate_url(bytes: &[u8], start: usize) -> usize {
+    if start > 0
+        && bytes[start - 1] == b'<'
+        && let Some(close) = scan_angle_destination(bytes, start)
+    {
+        return close;
+    }
+    let raw_end = scan_bare_url(bytes, start);
+    trim_trailing_prose_punct(bytes, start, raw_end)
+}
+
+/// Parses an inline Markdown link `[anchor](dest ["title"])` starting at `start`
+/// when `dest` is a syntactically valid `http://` or `https://` URL.
+///
+/// Image syntax (`![anchor](dest)`) is skipped so callers do not unwrap image
+/// alt text as a link.
+fn parse_markdown_link(input: &str, start: usize) -> Option<MarkdownLink<'_>> {
+    let bytes = input.as_bytes();
+    if start > 0 && bytes[start - 1] == b'!' {
+        return None;
+    }
+
+    let anchor_end = find_matching_bracket(bytes, start)?;
+    if bytes.get(anchor_end + 1) != Some(&b'(') {
+        return None;
+    }
+
+    let mut i = anchor_end + 2;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+
+    let (dest_start, dest_end, after_dest) = scan_markdown_dest(bytes, i)?;
+    let dest = &input[dest_start..dest_end];
+    match_scheme_prefix(dest.as_bytes())?;
+
+    i = skip_optional_markdown_title(bytes, after_dest)?;
+    if bytes.get(i) != Some(&b')') {
+        return None;
+    }
+    if parse_url(dest).is_err() {
+        return None;
+    }
+
+    Some(MarkdownLink {
+        anchor: &input[start + 1..anchor_end],
+        dest,
+        end: i + 1,
+    })
+}
+
+/// Finds the `]` matching the `[` at `start`, supporting balanced nested `[...]`
+/// and backslash-escaped brackets.
+fn find_matching_bracket(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut depth = 1_usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'[' | b']') {
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scans a Markdown link destination at `start` (either `<...>` or balanced
+/// bare text), returning `(dest_start, dest_end, cursor_after_dest)`.
+fn scan_markdown_dest(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+    if bytes.get(start) == Some(&b'<') {
+        let dest_start = start + 1;
+        let close = scan_angle_destination(bytes, dest_start)?;
+        return Some((dest_start, close, close + 1));
+    }
+    let end = scan_bare_url(bytes, start);
+    (end > start).then_some((start, end, end))
+}
+
+/// Skips optional whitespace and an optional `"title"` or `'title'` following a
+/// Markdown link destination, returning the byte index where `)` is expected.
+fn skip_optional_markdown_title(bytes: &[u8], after_dest: usize) -> Option<usize> {
+    let mut i = after_dest;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+        if i == after_dest {
+            return None;
+        }
+        let quote = bytes[i];
+        i += 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() && (bytes[i + 1] == quote || bytes[i + 1] == b'\\')
+            {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    Some(i)
+}
+
+/// Extracts the lowercased ASCII host from a transformed URL string.
+fn extract_host(url: &str) -> String {
+    UriRef::parse(url)
+        .ok()
+        .and_then(|uri| uri.authority().map(|auth| auth.host().to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+/// Records `url` in `found` (deduplicating via `seen` when `dedup` is `true`)
+/// and returns its 1-based index.
+fn record_url(
+    url: String,
+    dedup: bool,
+    found: &mut Vec<String>,
+    seen: &mut HashMap<String, usize>,
+) -> usize {
+    if dedup {
+        if let Some(&idx) = seen.get(&url) {
+            return idx;
+        }
+        let idx = found.len() + 1;
+        seen.insert(url.clone(), idx);
+        found.push(url);
+        idx
+    } else {
+        found.push(url);
+        found.len()
+    }
+}
+
+/// Expands `{n}` and `{host}` in `template` in a single pass, leaving all other
+/// `{` and `}` characters verbatim.
+fn render_placeholder(out: &mut String, template: &str, index: usize, host: &str) {
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(tail) = after_open.strip_prefix("n}") {
+            let _ = write!(out, "{index}");
+            rest = tail;
+        } else if let Some(tail) = after_open.strip_prefix("host}") {
+            out.push_str(host);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+}
+
 /// Checks `input` against the public-web URL admission rules in deterministic
 /// order, distinguishing RFC 3986 parse failures from policy rejections.
 fn check_public_web_url(input: &str) -> Result<(), PublicUrlError> {
@@ -457,8 +883,8 @@ fn is_tracking_param(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DedupOpts, canonicalize_url, dedup_urls, is_public_web_url, normalize_url, resolve_url,
-        validate_url,
+        DedupOpts, ExtractOpts, canonicalize_url, dedup_urls, extract_urls, is_public_web_url,
+        normalize_url, resolve_url, validate_url,
     };
 
     #[test]
@@ -857,5 +1283,203 @@ mod tests {
                 .message()
                 .starts_with("invalid URL at index 2: invalid URL at byte ")
         );
+    }
+
+    #[test]
+    fn extracts_mixed_schemes_and_removes_by_default() {
+        let input = "Check HTTP://Example.com and https://example.org/path?utm_source=x#top.";
+        let res = extract_urls(input, &ExtractOpts::default());
+        assert_eq!(
+            res.found,
+            vec!["http://example.com/", "https://example.org/path"]
+        );
+        assert_eq!(res.rewritten, "Check  and .");
+    }
+
+    #[test]
+    fn extracts_balanced_parens_ipv6_angle_brackets_and_delimited_periods() {
+        let input = "[Mercury](https://en.wikipedia.org/wiki/Mercury_(company)) \
+                     [Bloomberg](https://en.wikipedia.org/wiki/Bloomberg_L.P.) \
+                     <https://en.wikipedia.org/wiki/Bloomberg_(disambiguation)> \"Title\" \
+                     <https://en.wikipedia.org/wiki/Bloomberg_L.P.> \
+                     and [http://[2001:db8::1]/].";
+        let res = extract_urls(input, &ExtractOpts::default());
+        assert_eq!(
+            res.found,
+            vec![
+                "https://en.wikipedia.org/wiki/Mercury_(company)",
+                "https://en.wikipedia.org/wiki/Bloomberg_L.P.",
+                "https://en.wikipedia.org/wiki/Bloomberg_(disambiguation)",
+                "http://[2001:db8::1]/",
+            ]
+        );
+        // The two Bloomberg_L.P. URLs deduplicate to the same entry.
+        assert_eq!(
+            res.rewritten,
+            "[Mercury]() [Bloomberg]() <> \"Title\" <> and []."
+        );
+    }
+
+    #[test]
+    fn trims_trailing_prose_punctuation_only_on_bare_urls() {
+        let input =
+            "See https://example.com/a, https://example.com/b., and (https://example.com/c)!";
+        let res = extract_urls(input, &ExtractOpts::default());
+        assert_eq!(
+            res.found,
+            vec![
+                "https://example.com/a",
+                "https://example.com/b",
+                "https://example.com/c",
+            ]
+        );
+        assert_eq!(res.rewritten, "See , ., and ()!");
+
+        let trailing_multi = "End https://example.com/d?!',:;.";
+        let res_multi = extract_urls(trailing_multi, &ExtractOpts::default());
+        assert_eq!(res_multi.found, vec!["https://example.com/d"]);
+        assert_eq!(res_multi.rewritten, "End ?!',:;.");
+    }
+
+    #[test]
+    fn canonicalizes_dedups_and_renders_single_pass_placeholders() {
+        let input = "https://Example.COM:443/a?utm_source=x#top vs https://example.com/a";
+
+        let dedup = extract_urls(
+            input,
+            &ExtractOpts {
+                placeholder: "[{n}:{host}]".to_owned(),
+                ..ExtractOpts::default()
+            },
+        );
+        assert_eq!(dedup.found, vec!["https://example.com/a"]);
+        assert_eq!(dedup.rewritten, "[1:example.com] vs [1:example.com]");
+
+        let no_dedup = extract_urls(
+            input,
+            &ExtractOpts {
+                dedup: false,
+                placeholder: "[{n}:{host}]".to_owned(),
+                ..ExtractOpts::default()
+            },
+        );
+        assert_eq!(
+            no_dedup.found,
+            vec!["https://example.com/a", "https://example.com/a"]
+        );
+        assert_eq!(no_dedup.rewritten, "[1:example.com] vs [2:example.com]");
+
+        let lossless = extract_urls(
+            input,
+            &ExtractOpts {
+                canonicalize: false,
+                placeholder: "{n}:{host}".to_owned(),
+                ..ExtractOpts::default()
+            },
+        );
+        assert_eq!(
+            lossless.found,
+            vec![
+                "https://example.com:443/a?utm_source=x#top",
+                "https://example.com/a",
+            ]
+        );
+        assert_eq!(lossless.rewritten, "1:example.com vs 2:example.com");
+
+        let md = extract_urls(
+            "[SEC](https://www.sec.gov/x)",
+            &ExtractOpts {
+                placeholder: "url:{n}:{host}".to_owned(),
+                ..ExtractOpts::default()
+            },
+        );
+        assert_eq!(md.rewritten, "[SEC](url:1:www.sec.gov)");
+
+        let braces = extract_urls(
+            "https://www.sec.gov/x",
+            &ExtractOpts {
+                placeholder: "{unknown}{n}{{host}}".to_owned(),
+                ..ExtractOpts::default()
+            },
+        );
+        assert_eq!(braces.rewritten, "{unknown}1{www.sec.gov}");
+    }
+
+    #[test]
+    fn unwraps_markdown_links_and_handles_edge_cases() {
+        let opts = ExtractOpts {
+            strip_markdown_links: true,
+            ..ExtractOpts::default()
+        };
+        let input = "[Bloomberg](https://bloomberg.com) [](https://puck.news/) \
+                     [[1]](https://example.com) \
+                     [Single](https://single.example 'Title') \
+                     [Angle](<https://en.wikipedia.org/wiki/Bloomberg_(disambiguation)> \"T \\\"q\\\"\") \
+                     [Mail](mailto:a@b.com) \
+                     ![Alt](https://img.example/a.png) \
+                     [Bad](http://[::1) \
+                     https://bare.example/p.";
+        let res = extract_urls(input, &opts);
+        assert_eq!(
+            res.found,
+            vec![
+                "https://bloomberg.com/",
+                "https://puck.news/",
+                "https://example.com/",
+                "https://single.example/",
+                "https://en.wikipedia.org/wiki/Bloomberg_(disambiguation)",
+                "https://img.example/a.png",
+                "https://bare.example/p",
+            ]
+        );
+        assert_eq!(
+            res.rewritten,
+            "Bloomberg  [1] Single Angle [Mail](mailto:a@b.com) ![Alt]() [Bad](http://[::1) ."
+        );
+    }
+
+    #[test]
+    fn scrubs_non_public_urls_when_public_only_is_enabled() {
+        let input = "pub https://www.sec.gov/a meta http://169.254.169.254/latest/meta-data/ \
+                     local https://intranet.local/x";
+        let res = extract_urls(
+            input,
+            &ExtractOpts {
+                public_only: true,
+                placeholder: "url:{n}".to_owned(),
+                ..ExtractOpts::default()
+            },
+        );
+        assert_eq!(res.found, vec!["https://www.sec.gov/a"]);
+        assert_eq!(res.rewritten, "pub url:1 meta  local ");
+
+        let md_input =
+            "a [SEC](https://www.sec.gov/a) b [Meta](http://169.254.169.254/latest/meta-data/)";
+        let md_res = extract_urls(
+            md_input,
+            &ExtractOpts {
+                public_only: true,
+                strip_markdown_links: true,
+                ..ExtractOpts::default()
+            },
+        );
+        assert_eq!(md_res.found, vec!["https://www.sec.gov/a"]);
+        assert_eq!(md_res.rewritten, "a SEC b Meta");
+    }
+
+    #[test]
+    fn ignores_false_positives_and_invalid_tokens_without_swallowing_later_urls() {
+        let text = "std::vector 12:30 mailto:a@b.com ftp://files.example.com/x foohttps://example.com http://[::1";
+        let res = extract_urls(text, &ExtractOpts::default());
+        assert_eq!(res.found, Vec::<String>::new());
+        assert_eq!(res.rewritten, text);
+
+        let mixed = "bad http://[::1,https://example.com/ok and <https://example.org/unclosed";
+        let res_mixed = extract_urls(mixed, &ExtractOpts::default());
+        assert_eq!(
+            res_mixed.found,
+            vec!["https://example.com/ok", "https://example.org/unclosed"]
+        );
+        assert_eq!(res_mixed.rewritten, "bad http://[::1, and <");
     }
 }

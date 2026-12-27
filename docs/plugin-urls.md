@@ -8,6 +8,7 @@ Declare `uses: [urls]` in frontmatter. This Pack installs the Lua table `urls`. 
 | Compare URLs or remove trackers | `urls.canonical(input)` | Comparison key |
 | Normalize syntax and keep query and fragment | `urls.normalize(input)` | Normalized string |
 | Collect unique keys in first-seen order | `urls.dedup(list [, opts])` | Array of strings |
+| Extract and rewrite HTTP(S) URLs in prose or Markdown | `urls.extract(text [, opts])` | Array of strings, rewritten string |
 | Check RFC 3986 syntax, including relative references | `urls.validate(input)` | `true` |
 | Screen public HTTP(S) URLs without DNS | `urls.is_public_web(input)` | `true` |
 | Read or edit components | `urls.parse(input)` | Parts table |
@@ -75,6 +76,28 @@ for _, url in ipairs(args.links) do
 end
 return json.encode(originals)
 ```
+
+## Extract from prose and Markdown
+
+`urls.extract(text [, opts])` scans prose and Markdown for `http://` and `https://` URLs and returns two values: a 1-based array `found` of extracted URLs in first-seen order, and a `rewritten` string. Malformed tokens embedded in prose (such as `http://[::1`) stay verbatim in `rewritten` and stay out of `found`.
+
+```lua
+local found, rewritten = urls.extract("See [SEC](https://www.sec.gov/x)", {
+  placeholder = "url:{n}:{host}",
+})
+-- found: { "https://www.sec.gov/x" }
+-- rewritten: "See [SEC](url:1:www.sec.gov)"
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `canonicalize` | `true` | Apply canonicalization. Set false for lossless syntax normalization. |
+| `dedup` | `true` | Emit identical post-transform URLs once in `found` and reuse the same `{n}` index. |
+| `public_only` | `false` | Require `is_public_web`. Rejected non-public URLs are omitted from `found` and stripped from `rewritten` (or their enclosing Markdown link collapses to its anchor when `strip_markdown_links` is true). |
+| `placeholder` | `""` | Replacement template written for each admitted URL span. Supports `{n}` (1-based index in `found`) and `{host}` (lowercased ASCII host of the transformed URL); other braces pass through untouched. |
+| `strip_markdown_links` | `false` | Collapse inline Markdown links `[anchor](url)` with HTTP(S) destinations (including angle-bracketed destinations and optional titles) to `anchor` and remove bare URLs. Cannot be combined with a non-empty `placeholder`. |
+
+Scanning preserves balanced parentheses and IPv6 brackets, keeps trailing periods inside delimited Markdown links and angle-bracketed destinations, and trims trailing sentence punctuation only on bare prose URLs followed by whitespace or end-of-string. Images (`![alt](url)`) are not unwrapped as Markdown links. Non-string text, non-table options, non-string or unknown option keys, wrong option types, non-UTF-8 strings, and combining `strip_markdown_links = true` with a non-empty `placeholder` raise a Lua error prefixed with `urls.extract:`.
 
 ## Validate and filter
 

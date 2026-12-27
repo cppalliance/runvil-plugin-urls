@@ -9,7 +9,7 @@ The Plugin inserts one Pack, `runvil/urls`, which installs a native Lua prelude 
 
 ## Lua API
 
-Wrong argument types raise a Lua error. Invalid URL syntax or policy failure in `parse`, `validate`, `is_public_web`, `normalize`, `canonical`, `dedup`, and `resolve` returns a Lua error value (`nil, err` or `false, err`) so scripts can inspect untrusted URLs without `pcall`.
+Wrong argument types raise a Lua error. Invalid URL syntax or policy failure in `parse`, `validate`, `is_public_web`, `normalize`, `canonical`, `dedup`, and `resolve` returns a Lua error value (`nil, err` or `false, err`) so scripts can inspect untrusted URLs without `pcall`. `extract` ignores malformed URLs embedded in prose and leaves them verbatim in the rewritten string.
 
 | Function | Returns | Description |
 |---|---|---|
@@ -21,6 +21,7 @@ Wrong argument types raise a Lua error. Invalid URL syntax or policy failure in 
 | `urls.canonical(input)` | `string` or `nil, err` | Canonicalizes an RFC 3986 URI or relative reference (syntax normalization, `#fragment` and `http`:80/`https`:443 default-port removal, `/` root path on `http`/`https`, and tracking query parameter stripping) |
 | `urls.dedup(list [, opts])` | `string[]` or `nil, err` | Deduplicates a sequence of URL strings in first-seen order (`opts`: boolean `canonicalize`, or `{ canonicalize = true, drop_invalid = false, public_only = false }`) |
 | `urls.resolve(base, ref)` | `string` or `nil, err` | Resolves an RFC 3986 relative reference against an absolute base URI (RFC 3986 section 5.2) |
+| `urls.extract(text [, opts])` | `string[], string` | Extracts, validates, canonicalizes, deduplicates, and optionally rewrites `http://` and `https://` URLs in prose and Markdown (`opts`: `{ canonicalize = true, dedup = true, public_only = false, placeholder = "", strip_markdown_links = false }`; supports `{n}` and `{host}` in `placeholder`; rejects `strip_markdown_links = true` with a non-empty `placeholder`) |
 
 ### Table Shape
 
