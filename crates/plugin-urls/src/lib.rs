@@ -37,11 +37,11 @@ impl Plugin for Urls {
         .description("Parses, serializes, validates, normalizes, and resolves RFC 3986 URLs")
         .help(include_str!("../../../docs/plugin-urls.md"))];
 
-    fn load() -> Result<Urls, Refusal> {
+    fn load(_resources: &str) -> Result<Urls, Refusal> {
         Ok(Urls)
     }
 
-    fn new_pack(&self, pack: &str) -> Result<Box<dyn Pack>, Refusal> {
+    fn new_pack(&self, pack: &str, _resources: &str) -> Result<Box<dyn Pack>, Refusal> {
         if pack != "runvil/urls" {
             return Err(Refusal::new(format!(
                 "the Plugin urls makes no instance of the Pack {pack}"
